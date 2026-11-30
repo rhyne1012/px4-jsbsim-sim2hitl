@@ -89,4 +89,4 @@ Give the URL of this repository to an AI agent (for example Claude Code or Codex
 
 ## License
 
-BSD 3-Clause, see [LICENSE](LICENSE). PX4 (BSD 3-Clause) and JSBSim (LGPL-2.1) are used under their own licenses: JSBSim unmodified, built from its locked source release; PX4 with the patches of `px4/lock.toml`.
+BSD 3-Clause, see [LICENSE](LICENSE); the JSBSim files under `vehicles/` (named in each vehicle's README) are LGPL-2.1, see [LICENSES/LGPL-2.1.txt](LICENSES/LGPL-2.1.txt). PX4 (BSD 3-Clause) and JSBSim (LGPL-2.1) are used under their own licenses: JSBSim unmodified, built from its locked source release; PX4 with the patches of `px4/lock.toml`.

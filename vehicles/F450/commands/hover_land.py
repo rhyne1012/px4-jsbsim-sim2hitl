@@ -9,6 +9,7 @@ AUTO_LOITER, AUTO_LAND = (4, 3), (4, 6)
 
 class HoverLand:
     finish = 'release'
+    sees_disarm = True          # the pilot lets it watch PX4's disarm (docs/pilot.md, Multirotors)
 
     def __init__(self):
         self.phase = 'hover'

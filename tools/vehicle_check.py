@@ -318,7 +318,10 @@ def main():
     report = {'jsbsim': jsbsim.__version__, 'vehicle': str(a.folder)}
     toml_path = Path(a.folder) / 'vehicle.toml'
     toml = tomllib.loads(toml_path.read_text()) if toml_path.is_file() else {}
-    if toml.get('vehicle', {}).get('type') == 'multirotor':
+    kind = toml.get('vehicle', {}).get('type', 'fixed-wing')
+    if kind not in ('fixed-wing', 'multirotor'):
+        raise SystemExit(f'{toml_path} [vehicle] type {kind!r}: one of fixed-wing, multirotor')
+    if kind == 'multirotor':
         return multirotor_checks(a.folder, toml, a, report)
 
     fdm = load(a.folder, a.dt)

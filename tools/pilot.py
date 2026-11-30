@@ -80,7 +80,9 @@ MULTIROTOR_NUMBERS = {
     'rate': ('stick frames per second, 20-100', lambda x: 20 <= x <= 100),
 }
 AUTO = 4                              # PX4 custom main mode AUTO, and its submodes
-AUTO_TAKEOFF, AUTO_LOITER = (AUTO, 2), (AUTO, 3)
+AUTO_TAKEOFF, AUTO_LOITER, AUTO_LAND = (AUTO, 2), (AUTO, 3), (AUTO, 6)
+AIRBORNE_M = 1.                       # a multirotor above this height has left the ground
+ABANDON_SETTLE_S, ABANDON_LIMIT_S = 1.5, 30.   # abandon: a heartbeat this much later must show the disarm; give up
 CENTRED = [0, 0, 500, 0]              # MANUAL_CONTROL z 500: throttle stick centred (no climb, no descent)
 MULTIROTOR_TYPES = (mav.MAV_TYPE_QUADROTOR, mav.MAV_TYPE_HEXAROTOR, mav.MAV_TYPE_OCTOROTOR, mav.MAV_TYPE_TRICOPTER)
 
@@ -571,7 +573,10 @@ class MultirotorVehicle(Vehicle):
 
 class MultirotorTakeoff(Takeoff):
     """A multirotor: centred sticks throughout; PX4's AUTO_TAKEOFF does the takeoff and PX4 holds the position after it.
-    States: connect, check, mode, arm, climb, cruise (hover; the command script runs here), loiter, abandon, released."""
+    States: connect, check, mode, arm, climb, cruise (hover; the command script runs here), loiter, abandon, released.
+
+    From the arm request until the vehicle has left the ground, a stop or lost telemetry abandons the takeoff (abandon_step):
+    letting go of the sticks there would leave PX4 in AUTO_TAKEOFF, and it would take off by itself."""
 
     def __init__(self, args, link, clock):
         args.cruise_throttle = .5       # the throttle stick's centre, where a command sequence's 'loiter' end leaves it
@@ -580,9 +585,13 @@ class MultirotorTakeoff(Takeoff):
         self.pitch_scale = 1.
         self.sticks = list(CENTRED)
 
+    def script_sees_disarm(self):
+        """A running script that watches PX4's disarm itself (it lands): sees_disarm = True on a make_script() object."""
+        script = self.after_sequence
+        return bool(script and script.state == 'running' and getattr(script, 'sees_disarm', False))
+
     def after_step(self, now):
-        """Run the --after script once the takeoff is complete and the hover steady; also when PX4 has disarmed (a script
-        that lands sees the disarm). True while it runs."""
+        """Run the --after script once the takeoff is complete and the hover steady. True while it runs."""
         script, v, a = self.after_sequence, self.vehicle, self.a
         if script is None or script.state not in ('waiting', 'running'):
             return False
@@ -597,6 +606,8 @@ class MultirotorTakeoff(Takeoff):
                 self.after_ready_since = now
             if ready and now - self.after_ready_since >= a.after_stable_seconds:
                 script.begin()
+                if hasattr(script, 'expected_mode'):
+                    script.expected_mode = AUTO_LOITER   # a sequence starts from the hover, not from Stabilized
                 print('Command script started: ' + script.name, flush=True)
             elif now - self.after_wait_started >= a.after_timeout:
                 script.state, script.reason = 'failed', 'command script readiness timed out'
@@ -607,6 +618,30 @@ class MultirotorTakeoff(Takeoff):
             return True
         return False
 
+    def give_up(self, why):
+        """The takeoff failed: on the ground abandon it (disarm), in the air let go of the sticks."""
+        if self.airborne:
+            self.release(why)
+        else:
+            self.go('abandon', why)
+
+    def abandon_step(self, now, elapsed):
+        """Until a heartbeat shows the disarm: keep asking for it. PX4 refuses a plain disarm once its land detector says
+        'not landed', which it does from the takeoff ramp on, before the lift-off (Commander::disarm; seen 1.9 s after the
+        arming, the lift-off at about 4 s), so PX4's land mode is asked for as well. A heartbeat older than the settle
+        time proves nothing: an arm request may still be on its way."""
+        v = self.vehicle
+        self.sticks = list(CENTRED)
+        if now >= self.next.get('abandon', -math.inf):      # a key of its own: the first disarm goes out at once
+            self.next['abandon'] = now + .5
+            self.command(mav.MAV_CMD_COMPONENT_ARM_DISARM, 0)
+            if elapsed >= .5:
+                self.command(mav.MAV_CMD_DO_SET_MODE, 1, *AUTO_LAND)
+        if not v.armed and v.seen.get('HEARTBEAT', -math.inf) - self.since >= ABANDON_SETTLE_S:
+            self.release(self.reason)
+        elif elapsed > ABANDON_LIMIT_S:
+            self.release(f'{self.reason}; PX4 did not report a disarm within {ABANDON_LIMIT_S:.0f} s')
+
     def step(self, now, dt):
         v, a = self.vehicle, self.a
         self.dt = dt
@@ -616,18 +651,21 @@ class MultirotorTakeoff(Takeoff):
             self.next['heartbeat'] = now + 1
             self.link.send(mav.MAVLink_heartbeat_message(mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0, 0, 3))
         elapsed = now - self.since
+        on_ground = self.state == 'arm' or (self.state == 'climb' and not self.airborne)
         if self.stop and self.state not in ('released', 'abandon'):
-            if self.streaming and self.state == 'arm':
+            if self.streaming and on_ground:
                 self.go('abandon', self.stop_reason)
             else:
                 self.release(self.stop_reason)
         elif self.streaming and self.pilot_takeover(now):
             self.release(TAKEOVER)
-        elif self.streaming and not v.fresh(now):
-            if self.state == 'arm':
+        elif self.streaming and not v.fresh(now) and self.state != 'abandon':   # abandon goes on without telemetry
+            if on_ground:
                 self.go('abandon', 'telemetry lost')
             else:
                 self.release('telemetry lost')
+        elif self.state in ('climb', 'cruise', 'loiter') and not v.armed and not self.script_sees_disarm():
+            self.release('PX4 disarmed')
         elif self.state == 'connect':
             if v.fresh(now):
                 self.go('check')
@@ -651,6 +689,8 @@ class MultirotorTakeoff(Takeoff):
                     self.release('not disarmed on the ground: the takeoff starts only from the ground')
                 elif self.rc_mode:
                     self.release("INPUT = 'rc' is not supported for a multirotor")
+                elif self.after_sequence and self.after_sequence.finish == 'hold':
+                    self.release("ON_FINISH 'hold' ends in Stabilized: not for a multirotor (use 'loiter' or 'release')")
                 else:
                     self.streaming = True
                     self.go('mode')
@@ -680,32 +720,22 @@ class MultirotorTakeoff(Takeoff):
             elif self.arm_asked and now - self.arm_asked > 10 and not v.armed:
                 self.go('abandon', 'PX4 did not arm: ' + ' | '.join(v.texts[-2:]))
         elif self.state == 'climb':
-            self.airborne = self.airborne or v.height > 1
+            self.airborne = self.airborne or v.height > AIRBORNE_M
             if (v.mode, v.sub_mode) == AUTO_LOITER and abs(v.height - a.altitude) <= 1 and abs(v.climb) <= .5:
                 self.go('cruise')
             elif (v.mode, v.sub_mode) not in (AUTO_TAKEOFF, AUTO_LOITER):
-                self.release(f'PX4 left the takeoff (mode {v.mode}/{v.sub_mode})')
+                self.give_up(f'PX4 left the takeoff (mode {v.mode}/{v.sub_mode})')
             elif elapsed > 60:
-                self.release(f'takeoff not complete after 60 s (height {v.height:.1f} m, mode {v.mode}/{v.sub_mode})')
+                self.give_up(f'takeoff not complete after 60 s (height {v.height:.1f} m, mode {v.mode}/{v.sub_mode})')
         elif self.state == 'cruise':
             if self.after_step(now):
                 pass                                            # the command script owns the flight for this tick
             else:
                 self.sticks = list(CENTRED)
-        elif self.state == 'abandon':
-            self.sticks = [0, 0, 0, 0]
-            if now >= self.next['command'] and v.armed:
-                self.next['command'] = now + 1
-                self.command(mav.MAV_CMD_COMPONENT_ARM_DISARM, 0)
-            if not v.armed or elapsed > 5:
-                self.release(self.reason)
-
-        script = self.after_sequence
-        running = bool(script and script.state == 'running')
-        if self.state in ('climb', 'cruise', 'loiter') and not v.armed and not running:
-            self.release('PX4 disarmed')
-        elif self.state == 'loiter' and not running:
+        elif self.state == 'loiter':
             self.sticks = list(CENTRED)                         # PX4 navigates; the keepalive
+        elif self.state == 'abandon':
+            self.abandon_step(now, elapsed)
         if self.streaming and not self.transmitter_off():
             self.link.send(mav.MAVLink_manual_control_message(TARGET[0], *self.sticks, 0))
         self.report(now)
@@ -746,8 +776,17 @@ def vehicle_toml(args):
     return tomllib.loads(where.read_text()), where
 
 
+VEHICLE_TYPES = ('fixed-wing', 'multirotor')
+
+
 def is_multirotor(args):
-    return vehicle_toml(args)[0].get('vehicle', {}).get('type') == 'multirotor'
+    """vehicle.toml [vehicle] type; without one a vehicle is a fixed-wing. A name this pilot does not know refuses the
+    flight: it must not be flown as something else."""
+    toml, where = vehicle_toml(args)
+    kind = toml.get('vehicle', {}).get('type', 'fixed-wing')
+    if kind not in VEHICLE_TYPES:
+        raise ValueError(f'{where} [vehicle] type {kind!r}: one of {", ".join(VEHICLE_TYPES)}')
+    return kind == 'multirotor'
 
 
 def pilot_numbers(args):

@@ -12,7 +12,7 @@ The toolkit's quadrotor test vehicle: JSBSim 1.3.3's own example `aircraft/F450`
 
 ## Files and licence
 
-JSBSim's files are LGPL-2.1 and keep that licence here (commit `66f7faf`, checked against the git blobs). Copied unchanged:
+JSBSim's files are LGPL-2.1 and keep that licence here ([LICENSES/LGPL-2.1.txt](../../LICENSES/LGPL-2.1.txt); commit `66f7faf`, checked against the git blobs). Copied unchanged:
 
 - `Aero.xml`, `Gear.xml`, `Mass.xml`, `Metrics.xml`, `Propulsion.xml`, `Effectors.xml` (from `aircraft/F450`)
 - `Engines/DJI_E305.xml`, `Engines/DJI_9450.xml` (from `engine/`)

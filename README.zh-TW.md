@@ -89,4 +89,4 @@
 
 ## 授權
 
-BSD 3-Clause，見 [LICENSE](LICENSE)。PX4（BSD 3-Clause）與 JSBSim（LGPL-2.1）依各自的授權使用：JSBSim 未經修改，由鎖定版本的原始碼編譯；PX4 套用 `px4/lock.toml` 所列的修補。
+BSD 3-Clause，見 [LICENSE](LICENSE)；`vehicles/` 中的 JSBSim 檔案（各載具的 README 有列出）為 LGPL-2.1，見 [LICENSES/LGPL-2.1.txt](LICENSES/LGPL-2.1.txt)。PX4（BSD 3-Clause）與 JSBSim（LGPL-2.1）依各自的授權使用：JSBSim 未經修改，由鎖定版本的原始碼編譯；PX4 套用 `px4/lock.toml` 所列的修補。
