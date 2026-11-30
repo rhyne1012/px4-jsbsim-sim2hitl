@@ -52,7 +52,7 @@ Each vehicle lives in its own repository and pins a version of this project. Thi
 
 ## Supported vehicles
 
-Any vehicle JSBSim can describe is in scope, for example fixed-wing aircraft, multirotors, VTOL aircraft and helicopters. Every interface is to be verified with two test vehicles, one fixed-wing and one quadrotor, so that no interface assumes a particular vehicle type; the fixed-wing (`vehicles/testbird`) exists, the quadrotor is planned. Actual support is what the verification matrix shows: an unverified combination is not supported. **Today the pipeline and its checks cover fixed-wing aircraft only**: the pilot flies a fixed-wing runway takeoff, the vehicle check trims a fixed-wing, and simhost runs at a fixed 250 Hz HIL rate. They are extended when a second vehicle type arrives, not before.
+Any vehicle JSBSim can describe is in scope, for example fixed-wing aircraft, multirotors, VTOL aircraft and helicopters. Every interface is to be verified with two test vehicles, one fixed-wing and one quadrotor, so that no interface assumes a particular vehicle type; the fixed-wing (`vehicles/testbird`) exists; the quadrotor (`vehicles/F450`, JSBSim's own example) has flown in SITL (takeoff, 60 s hover, landing, in still air with ideal sensors), not in HITL yet. Actual support is what the verification matrix shows: an unverified combination is not supported. **Multirotors are covered in SITL only**: the pilot flies a multirotor by PX4's takeoff mode (a fixed-wing by a runway takeoff), the vehicle check runs hover checks for it, and no multirotor has been flown in HITL; the linear models and the fast core are for fixed-wing, and simhost runs at a fixed 250 Hz HIL rate. These limits are extended when a vehicle needs it, not before.
 
 ## Features
 
@@ -89,4 +89,4 @@ Give the URL of this repository to an AI agent (for example Claude Code or Codex
 
 ## License
 
-BSD 3-Clause, see [LICENSE](LICENSE). PX4 (BSD 3-Clause) and JSBSim (LGPL-2.1) are used under their own licenses: JSBSim unmodified, built from its locked source release; PX4 with the patches of `px4/lock.toml`.
+BSD 3-Clause, see [LICENSE](LICENSE); the JSBSim files under `vehicles/` (named in each vehicle's README) are LGPL-2.1, see [LICENSES/LGPL-2.1.txt](LICENSES/LGPL-2.1.txt). PX4 (BSD 3-Clause) and JSBSim (LGPL-2.1) are used under their own licenses: JSBSim unmodified, built from its locked source release; PX4 with the patches of `px4/lock.toml`.

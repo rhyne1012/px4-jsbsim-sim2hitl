@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<!-- The four ESC commands (0-1) that PX4's motor outputs drive (vehicle.toml). In JSBSim's F450 they come out of its own
+     flight control (FlightControl.xml), which is left out here: PX4 is the flight control. Effectors.xml reads them. -->
+<system name="esc_commands">
+  <property value="0.0">fcs/cmdEscFR_nd</property>
+  <property value="0.0">fcs/cmdEscAL_nd</property>
+  <property value="0.0">fcs/cmdEscFL_nd</property>
+  <property value="0.0">fcs/cmdEscAR_nd</property>
+</system>

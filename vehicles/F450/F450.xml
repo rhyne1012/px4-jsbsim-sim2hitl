@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<!--
+  F450: the toolkit's quadrotor test vehicle. JSBSim 1.3.3's own example aircraft/F450 (LGPL-2.1, commit 66f7faf), used
+  only to run the toolkit end to end. It does not represent a real DJI F450. README.md lists the differences from JSBSim's
+  files: this file and Systems/esc_commands.xml are the only ones not copied unchanged.
+-->
+<fdm_config name="F450" release="ALPHA" version="2.0">
+    <fileheader/>
+
+    <metrics file="Metrics.xml"/>
+
+    <mass_balance file="Mass.xml"/>
+
+    <ground_reactions file="Gear.xml"/>
+
+    <propulsion file="Propulsion.xml"/>
+
+    <system file="esc_commands"/>
+    <system file="Effectors.xml"/>
+
+    <aerodynamics file="Aero.xml"/>
+
+</fdm_config>

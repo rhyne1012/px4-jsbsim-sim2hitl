@@ -23,6 +23,7 @@ PX4 (flight control)        JSBSim (flight dynamics)          upstream, locked v
 A vehicle is a JSBSim aircraft folder (`<name>/<name>.xml`, `Engines/`, `Systems/`), plus `vehicle.toml`:
 
 - the JSBSim model name
+- the vehicle type: `type = "multirotor"` makes `tools/vehicle_check.py` run its hover checks instead of level-flight trims (default: `"fixed-wing"`; any other name is refused)
 - the PX4 airframe and parameter file for each recipe kind
 - the actuator map: PX4 output channel → JSBSim command property, with scale, sign and kind (servo or motor)
 - the default avionics profile
@@ -101,7 +102,7 @@ Python tools in `tools/` drive everything that is not physics:
 | `fc.py` | one flight controller over MAVLink: identity, parameters (exact bytes), SD files (MAVLink FTP), logs, disarm, reboot, recover | [recipes.md](recipes.md) |
 | `deploy.py` | puts a recipe on a flight controller: flash, parameters, boot file, logger topics, one reboot, the proof | [recipes.md](recipes.md) |
 | `sitl_fc.py` | a recipe's SITL FC: PX4 SITL built with its modules and started like the flight controller | [sitl_fc.md](sitl_fc.md) |
-| `pilot.py`, `sequence.py` | the pilot (a fixed-wing takeoff flown with sticks) and the command scripts it runs | [pilot.md](pilot.md) |
+| `pilot.py`, `sequence.py` | the pilot (a fixed-wing takeoff flown with sticks, or a multirotor taken off by PX4) and the command scripts it runs | [pilot.md](pilot.md) |
 | `fly.py` | one test flight of a recipe, SITL or HITL: FC, simhost, pilot, recover, the flight's log, the check | [recipes.md](recipes.md) |
 | `linear.py` | trims, linear models and transfer functions of a fixed-wing vehicle, checked against the nonlinear model; the compare of two such records | its docstring; `linear_model.m` reads them into MATLAB |
 
@@ -138,6 +139,7 @@ Planned. Several vehicle repositories can share one computer. A machine-wide reg
 | `RunIC` also advances the flight-control components (they keep the step they were loaded with), and `forces/hold-down` zeroes the velocities | actuator and engine poles are measured on free runs with the airframe's own response taken out (`tools/linear.py`) |
 | JSBSim has no RK4 integrator | Adams-Bashforth 2 with 1 kHz substeps |
 | Propeller thrust uses only the axial inflow (no rotor drag in edgewise flight) | aerodynamic functions in the vehicle definition (multirotors) |
+| JSBSim's ground friction asks for the acceleration that stops the contact in one Euler step; with Adams-Bashforth 2 (simhost's choice) the velocity of a vehicle at rest then alternates in sign every frame and does not decay (roots −1 and 0.5) | **not handled yet**: simhost samples every fourth frame, so PX4 gets a constant false acceleration on the ground (up to about 1.4 m/s² on F450 and 0.6 on Testbird in JSBSim alone, 2026-12-01). The mean over the four frames is 0 |
 | `execrate` has no phase, so PWM hold timing cannot be modelled in JSBSim | avionics layer |
 | JSBSim at 1 kHz is too slow for sim-bound training (a fixed-wing PPO training: 7.4× as long) | the fast core (`fastcore/`), generated from the JSBSim definition |
 

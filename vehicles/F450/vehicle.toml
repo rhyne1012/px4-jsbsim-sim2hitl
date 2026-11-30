@@ -1,0 +1,49 @@
+# F450 in PX4: how PX4's motor outputs drive the JSBSim model.
+
+[vehicle]
+name = "F450"
+jsbsim_model = "F450"
+type = "multirotor"          # the pilot and tools/vehicle_check.py: hover instead of a runway and level flight
+
+# HIL_ACTUATOR_CONTROLS channel (0-based) -> JSBSim property. PX4's Motor 1-4 (HIL_ACT_FUNC1-4 = 101-104) are channels
+# 0-3. PX4's quad X numbering (CA_ROTORn_PX/PY, airframe 4001: 1 front right, 2 rear left, 3 front left, 4 rear right;
+# 1 and 2 turn counter-clockwise seen from above) is the order and the spin of JSBSim's F450 engines 0-3.
+[[actuators]]
+channel = 0
+property = "fcs/cmdEscFR_nd"
+kind = "motor"
+gain = 1.0
+
+[[actuators]]
+channel = 1
+property = "fcs/cmdEscAL_nd"
+kind = "motor"
+gain = 1.0
+
+[[actuators]]
+channel = 2
+property = "fcs/cmdEscFL_nd"
+kind = "motor"
+gain = 1.0
+
+[[actuators]]
+channel = 3
+property = "fcs/cmdEscAR_nd"
+kind = "motor"
+gain = 1.0
+
+[start]
+agl_m = 0.152                # CG height at rest on the gear
+heading_deg = 0.0
+
+[record]
+properties = [
+  "propulsion/engine[0]/propeller-rpm", "propulsion/engine[1]/propeller-rpm",
+  "propulsion/engine[2]/propeller-rpm", "propulsion/engine[3]/propeller-rpm",
+  "propulsion/engine[0]/thrust-lbs", "propulsion/engine[1]/thrust-lbs",
+  "propulsion/engine[2]/thrust-lbs", "propulsion/engine[3]/thrust-lbs",
+]
+
+[pilot]                      # tools/pilot.py: PX4's takeoff mode, then the command script (docs/pilot.md, Multirotors)
+altitude = 10.0              # m above the takeoff point; the recipe sets MIS_TAKEOFF_ALT to it
+rate = 50

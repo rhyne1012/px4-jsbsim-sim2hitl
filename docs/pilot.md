@@ -132,6 +132,25 @@ What a script may use; nothing else is part of the contract.
 
 `status.json` reports the script: `after_script`, `after_state` (`disabled`, `waiting`, `running`, `complete`, `failed`, `cancelled`), `after_step` (from 0), `after_reason`.
 
+## Multirotors
+
+A vehicle whose `vehicle.toml` says `type = "multirotor"` is flown by `MultirotorTakeoff`: the sticks stay centred (MANUAL_CONTROL z 500, the keep-alive) throughout, and PX4's own AUTO_TAKEOFF does the takeoff. Its `[pilot]` table holds two numbers: `altitude` (m above the takeoff point; the recipe's `MIS_TAKEOFF_ALT` must equal it, which the pilot reads back) and `rate` (Hz).
+
+| State | What the pilot does | Next |
+|---|---|---|
+| connect, check | as the fixed-wing; reads back `SYS_HITL` and `MIS_TAKEOFF_ALT`; a multirotor (quad, hexa, octo or tri), disarmed, height within ±5 m; refuses `INPUT = 'rc'` and a sequence that ends in `hold` (Stabilized) | all pass |
+| mode | streams the sticks for 1 s, waits for PX4's pre-arm checks, requests AUTO_TAKEOFF until shown | AUTO_TAKEOFF |
+| arm | requests arming | armed; abandons after 10 s, or when PX4 leaves AUTO_TAKEOFF |
+| climb | PX4 climbs to `MIS_TAKEOFF_ALT` and switches to AUTO_LOITER by itself | in AUTO_LOITER within 1 m and 0.5 m/s; gives up after 60 s or in another mode: abandons on the ground, lets go of the sticks in the air |
+| cruise | hovers with centred sticks; the command script starts once steady for `--after-stable-seconds` (AUTO_LOITER, height within 1 m, climb within 0.5 m/s, roll and pitch within 5°) | — |
+| loiter | centred sticks, as the fixed-wing | — |
+
+**Before the lift-off a stop or lost telemetry abandons the takeoff** (from the arm request until the height is 0.5 m above its reading on the ground; the reading there need not be 0). Letting go of the sticks there leaves PX4 in AUTO_TAKEOFF, and it can take off by itself. The pilot keeps the centred sticks on and asks for a **forced** disarm every 0.5 s: PX4 refuses a plain one once its land detector says "not landed", which it does about 2 s after the arming, seconds before the lift-off, and PX4's land mode started on the ground tipped the vehicle over in some runs. The outputs are simulated (`SYS_HITL` 1 was read back), and `fly.py` ends every flight with the same command. It goes on without telemetry, and ends only when a heartbeat at least 1.5 s later shows the disarm (an arm request may still be on its way), or after 30 s with an exit that is not clean. In 480 SITL flights every abandon disarmed and none tipped; the vehicle was at most 1.6 m up when it was disarmed (lost telemetry shows only after 1 s), and drops from there. Higher up the pilot lets go of the sticks, as the fixed-wing does, and PX4's RC-loss failsafe returns and lands.
+
+**A disarm ends the flight.** In climb, cruise and loiter the pilot releases with "PX4 disarmed" and the command script is cancelled. Only a `make_script()` object with `sees_disarm = True` is ticked on and judges the disarm itself: a script that lands needs it, because PX4 leaves AUTO_LAND for AUTO_LOITER in the same moment as it disarms (`vehicles/F450/commands/hover_land.py`).
+
+**A sequence** starts from the hover (AUTO_LOITER), so it may begin with any action; its `ON_FINISH` is `loiter` or `release`.
+
 ## Known limits
 
 - **Ground-station takeover through simhost.** The takeover check acts on MANUAL_CONTROL from another system that reaches the pilot's port. simhost's relay passes only the flight controller's messages to its peers, so a ground station's joystick on the relay goes to PX4 and never reaches the pilot: through simhost, this hand-back does not trigger. Keep the ground station's joystick off while the pilot flies; use `stop` instead.

@@ -52,7 +52,7 @@
 
 ## 支援載具
 
-凡 JSBSim 能描述的載具都在支援範圍內，例如固定翼、多旋翼、VTOL 與直升機。本專案將以兩台測試載具（固定翼、四旋翼）驗證所有介面，避免介面隱含特定的載具形式；固定翼（`vehicles/testbird`）已完成，四旋翼規劃中。實際支援以驗證矩陣為準，未經驗證的組合不算支援。**目前的流程與檢查僅涵蓋固定翼**：飛手程式執行固定翼跑道起飛，載具檢查以固定翼配平，simhost 以固定的 250 Hz HIL 頻率運行。待第二種載具實際納入時再行擴充，不預先設計。
+凡 JSBSim 能描述的載具都在支援範圍內，例如固定翼、多旋翼、VTOL 與直升機。本專案將以兩台測試載具（固定翼、四旋翼）驗證所有介面，避免介面隱含特定的載具形式；固定翼（`vehicles/testbird`）已完成；四旋翼（`vehicles/F450`，JSBSim 內建範例）已完成 SITL 飛行（起飛、60 秒懸停、降落，無風且感測器理想），尚未進行 HITL。實際支援以驗證矩陣為準，未經驗證的組合不算支援。**多旋翼目前僅涵蓋 SITL**：飛手程式以 PX4 起飛模式操作多旋翼（固定翼則為跑道起飛），載具檢查對多旋翼執行懸停檢查，尚未有多旋翼進行 HITL；線性模型與 fast core 僅適用固定翼。simhost 以固定的 250 Hz HIL 頻率運行。這些限制待有載具需要時再行擴充，不預先設計。
 
 ## 功能
 
@@ -89,4 +89,4 @@
 
 ## 授權
 
-BSD 3-Clause，見 [LICENSE](LICENSE)。PX4（BSD 3-Clause）與 JSBSim（LGPL-2.1）依各自的授權使用：JSBSim 未經修改，由鎖定版本的原始碼編譯；PX4 套用 `px4/lock.toml` 所列的修補。
+BSD 3-Clause，見 [LICENSE](LICENSE)；`vehicles/` 中的 JSBSim 檔案（各載具的 README 有列出）為 LGPL-2.1，見 [LICENSES/LGPL-2.1.txt](LICENSES/LGPL-2.1.txt)。PX4（BSD 3-Clause）與 JSBSim（LGPL-2.1）依各自的授權使用：JSBSim 未經修改，由鎖定版本的原始碼編譯；PX4 套用 `px4/lock.toml` 所列的修補。

@@ -16,7 +16,7 @@ The toolkit's fixed-wing test vehicle. It is not a real aircraft, and it never s
 - `testbird.xml`: the vehicle (JSBSim 1.3.3).
 - `Systems/controls.xml`: the actuators, with their sign conventions.
 - `Engines/testbird_motor.xml`: the motor (JSBSim `brushless_dc_motor`).
-- `Engines/APC_18x8E.xml`: the propeller, copied unchanged from JSBSim's `engine/` folder (LGPL-2.1). It is APC's PER3 measurement data, converted by JSBSim's `apc_dat_to_jsbsim_xml.py`.
+- `Engines/APC_18x8E.xml`: the propeller, copied unchanged from JSBSim's `engine/` folder (LGPL-2.1, [LICENSES/LGPL-2.1.txt](../../LICENSES/LGPL-2.1.txt)). It is APC's PER3 measurement data, converted by JSBSim's `apc_dat_to_jsbsim_xml.py`.
 - `aeromatic/answers.txt`: the first attempt (see below).
 - `vehicle.toml`: how PX4's outputs drive the model, the start position, and the pilot's numbers (`[pilot]`).
 - `configs/`: model configurations (`aft_cg.toml`, `slow_servos.toml`).
