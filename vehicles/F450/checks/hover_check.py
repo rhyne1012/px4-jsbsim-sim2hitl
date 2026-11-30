@@ -10,7 +10,8 @@ Limits, agreed on 2026-12-01 before the first F450 flight:
       horizontal position within 2 m of where the judged 60 s began (vehicle_local_position x, y);
   - no failsafe (vehicle_status failsafe) from the arming to the end.
 The flight is also the agreed sequence, so these are judged too: takeoff and hover reached by PX4's modes, then
-AUTO_LAND (nav_state 18), PX4 reports landed (vehicle_land_detected) and disarms itself.
+AUTO_LAND (nav_state 18), PX4 reports landed (vehicle_land_detected) and disarms itself (disarming reason 6, landing; a
+forced disarm by the runner is another reason).
 Writes {"verdict": PASS | FAIL | INSUFFICIENT_EVIDENCE, "problems", "missing", "info"}; a missing topic or interval is
 INSUFFICIENT_EVIDENCE, never PASS. Exit 0 when a result was written.
 """
@@ -21,6 +22,7 @@ import numpy as np
 from pyulog import ULog
 
 LOITER, LAND, ARMED = 4, 18, 2
+DISARM_BY_LANDING = 6    # vehicle_status latest_disarming_reason: PX4's own land detection, not a command
 HOVER_S, TAKEOFF_M, HEIGHT_BAND_M, HORIZONTAL_M = 60.0, 10.0, 1.0, 2.0
 
 
@@ -91,6 +93,10 @@ def main():
                 problems.append('PX4 did not disarm')
             else:
                 t_end = float(t[i_arm:][np.flatnonzero(after)[0]])
+                reason = int(status['latest_disarming_reason'][i_arm:][np.flatnonzero(after)[0]])
+                info['disarm_reason'] = reason
+                if reason != DISARM_BY_LANDING:
+                    problems.append(f'disarmed for reason {reason}, not by PX4 after the landing ({DISARM_BY_LANDING})')
                 info['armed_s'] = round(t_end - t_arm, 1)
                 tl = land['timestamp'] * 1e-6
                 near = (tl <= t_end + 0.5)
