@@ -6,6 +6,8 @@ SITL FC instance it did not start. No PX4, simhost or flight controller is used.
 """
 import argparse
 import json
+import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -83,9 +85,47 @@ class Verdict(unittest.TestCase):
 
     def test_simhost_timing_fails_the_flight(self):
         for sim, mode in (({'lockstep_waits_timed_out': 1}, 'sitl'), ({'late_steps': 2, 'max_lateness_ms': 6.1}, 'hitl'),
-                          (None, 'sitl')):
+                          (None, 'sitl'),
+                          ({'late_steps': 0, 'max_actuator_gap_ms': 600.0}, 'hitl'),   # the FC's outputs stopped
+                          ({'late_steps': 0}, 'hitl')):                                # a simhost that does not measure it
             s = dict(self.GOOD, simhost_problems=fly.simhost_problems(sim, mode))
             self.assertEqual(fly.verdict(s), 'FAIL', (sim, mode))
+
+
+    def test_hitl_pass(self):
+        s = dict(self.GOOD, simhost_problems=fly.simhost_problems({'late_steps': 0, 'max_actuator_gap_ms': 12.0}, 'hitl'))
+        self.assertEqual(fly.verdict(s), 'PASS')
+
+
+class Stopped(unittest.TestCase):
+    """A signal from outside in mid-flight: the FC is still disarmed and recovered, and the run says what happened."""
+    def stopped_by(self, number):
+        before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                run = fly.Run(args(make_repo(root, ''), root / 'run', mode='hitl'))
+                done = []
+                run.keep_vehicle = lambda: {}
+                run.prepare_hitl = lambda: {'identity': {}}
+                run.start_simhost = lambda: None
+                run.mavlink = lambda: object()
+                run.start_pilot = lambda: os.kill(os.getpid(), number)   # in the air
+                run.force_disarm = lambda m: done.append('force disarm')
+                run.recover_and_log = lambda: (done.append('recover'), None)
+                code = run.go()
+                return code, done, json.loads((root / 'run' / 'summary.json').read_text())
+        finally:
+            for s, handler in before.items():
+                signal.signal(s, handler)
+
+    def test_recover_after_a_signal(self):
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            code, done, summary = self.stopped_by(number)
+            self.assertEqual((code, done), (1, ['force disarm', 'recover']), number)
+            self.assertEqual(summary['interrupted'], number.name)
+            self.assertEqual(summary['verdict'], 'FAIL')
+            self.assertIn(number.name, summary['error'])
 
 
 class SitlInstance(unittest.TestCase):

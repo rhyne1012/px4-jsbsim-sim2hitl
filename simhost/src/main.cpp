@@ -10,8 +10,8 @@
 // Channels given with --servo-channel go through the servo signal chain first (avionics/servo_chain.h, at the physics
 // step), set by --set avionics/servo/{pwm-period-s,pwm-phase-s,delay-s}=VALUE; it is off by default.
 // --set PROP=VALUE sets a JSBSim property before the start (configurations: point masses, declared properties, ...);
-// --at T:PROP=VALUE sets one when the simulated time reaches T (scenario events such as actuator failures). Both refuse
-// a property the vehicle does not have, since JSBSim would create it silently.
+// --at T:PROP=VALUE sets one when the simulated time reaches T (scenario events such as actuator failures). These and
+// --actuator refuse a property the vehicle does not have, since JSBSim would create it silently.
 //
 // A SITL FC with its own startup (a vehicle repository's flight-controller build on the computer, PX4's
 // simulator_mavlink in UDP mode): --sitl-udp LOCAL:REMOTE for the simulator link and --mavlink-udp LOCAL:REMOTE for its
@@ -208,7 +208,12 @@ int main(int argc, char **argv) {
       std::vector<Mapping> maps;
     };
     std::vector<Target> targets;
-    for (const auto &[prop, maps] : o.actuators) targets.push_back({vehicle.node(prop), maps});
+    for (const auto &[prop, maps] : o.actuators) {
+      if (!vehicle.has(prop)) throw std::runtime_error("--actuator: the vehicle has no property " + prop);
+      for (const Mapping &m : maps)
+        if (m.channel < 0 || m.channel >= 16) throw std::runtime_error("--actuator: the channel must be 0..15");
+      targets.push_back({vehicle.node(prop), maps});
+    }
     for (const auto &[prop, value] : o.sets) {
       if (!vehicle.has(prop)) throw std::runtime_error("--set: the vehicle has no property " + prop);
       vehicle.set(prop, value);
@@ -292,6 +297,16 @@ int main(int argc, char **argv) {
     long steps = 0, waits_timed_out = 0, waits_interrupted = 0, late_steps = 0;
     double first_timeout_s = -1.0;   // simulated time of the first lockstep wait that timed out
     double max_late_ms = 0.0;
+    // Real time: the longest time without actuator outputs while armed (the physics then flies on the last ones). Not in
+    // lockstep: there the wait for each answer covers it, and wall time between answers means nothing.
+    double max_gap_ms = 0.0;
+    long actuator_messages = 0;
+    auto last_actuator = std::chrono::steady_clock::now();
+    const auto note_gap = [&]() {
+      if (!armed || o.lockstep) return;
+      const auto gap = std::chrono::steady_clock::now() - last_actuator;
+      max_gap_ms = std::max(max_gap_ms, std::chrono::duration<double, std::milli>(gap).count());
+    };
     const int gps_every = static_cast<int>(std::lround(profile.gps_period_s / o.hil_dt));
     auto wall_next = std::chrono::steady_clock::now();
     long pilot_waits = 0;
@@ -302,6 +317,9 @@ int main(int argc, char **argv) {
       if (m.msgid != MAVLINK_MSG_ID_HIL_ACTUATOR_CONTROLS) return;
       mavlink_hil_actuator_controls_t a;
       mavlink_msg_hil_actuator_controls_decode(&m, &a);
+      note_gap();
+      last_actuator = std::chrono::steady_clock::now();
+      ++actuator_messages;
       std::memcpy(controls, a.controls, sizeof controls);
       armed = (a.mode & MAV_MODE_FLAG_SAFETY_ARMED) != 0;
       answered = true;
@@ -425,6 +443,7 @@ int main(int argc, char **argv) {
       } else {
         // Real time (HITL, or SITL before PX4 first answers): keep the HIL period on the wall clock, serve what comes.
         // A step is late when its sensor message leaves more than one HIL period after its slot.
+        note_gap();   // also a gap that has not ended
         const auto now = std::chrono::steady_clock::now();
         if (steps > 1) {
           const double late_ms = std::chrono::duration<double, std::milli>(now - wall_next).count();
@@ -439,13 +458,16 @@ int main(int argc, char **argv) {
     }
     std::cerr << "simhost: stopped at " << steps * o.hil_dt << " s simulated, " << waits_timed_out
               << " lockstep waits timed out, " << late_steps << " late steps (max lateness " << max_late_ms << " ms), "
-              << pilot_waits << " waits for the pilot\n";
+              << pilot_waits << " waits for the pilot, " << actuator_messages << " actuator messages"
+              << (o.lockstep ? std::string() : " (longest gap while armed " + std::to_string(max_gap_ms) + " ms)") << '\n';
     // One machine-readable line for the runner: the first timeout locates a lockstep problem in simulated time.
     std::cerr << "simhost-summary: {\"simulated_s\": " << steps * o.hil_dt << ", \"lockstep\": " << (o.lockstep ? "true" : "false")
               << ", \"lockstep_waits_timed_out\": " << waits_timed_out << ", \"first_timeout_simulated_s\": "
               << (first_timeout_s < 0 ? std::string("null") : std::to_string(first_timeout_s))
               << ", \"lockstep_waits_ended_by_stop\": " << waits_interrupted << ", \"late_steps\": " << late_steps
-              << ", \"max_lateness_ms\": " << max_late_ms << ", \"pilot_waits\": " << pilot_waits << "}\n";
+              << ", \"max_lateness_ms\": " << max_late_ms << ", \"pilot_waits\": " << pilot_waits
+              << ", \"actuator_messages\": " << actuator_messages << ", \"max_actuator_gap_ms\": "
+              << (o.lockstep ? std::string("null") : std::to_string(max_gap_ms)) << "}\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << "simhost: " << e.what() << '\n';
