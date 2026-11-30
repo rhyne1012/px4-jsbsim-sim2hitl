@@ -139,6 +139,7 @@ Planned. Several vehicle repositories can share one computer. A machine-wide reg
 | `RunIC` also advances the flight-control components (they keep the step they were loaded with), and `forces/hold-down` zeroes the velocities | actuator and engine poles are measured on free runs with the airframe's own response taken out (`tools/linear.py`) |
 | JSBSim has no RK4 integrator | Adams-Bashforth 2 with 1 kHz substeps |
 | Propeller thrust uses only the axial inflow (no rotor drag in edgewise flight) | aerodynamic functions in the vehicle definition (multirotors) |
+| JSBSim's ground friction asks for the acceleration that stops the contact in one Euler step; with Adams-Bashforth 2 (simhost's choice) the velocity of a vehicle at rest then alternates in sign every frame and does not decay (roots −1 and 0.5) | **not handled yet**: simhost samples every fourth frame, so PX4 gets a constant false acceleration on the ground (up to about 1.4 m/s² on F450 and 0.6 on Testbird in JSBSim alone, 2026-12-01). The mean over the four frames is 0 |
 | `execrate` has no phase, so PWM hold timing cannot be modelled in JSBSim | avionics layer |
 | JSBSim at 1 kHz is too slow for sim-bound training (a fixed-wing PPO training: 7.4× as long) | the fast core (`fastcore/`), generated from the JSBSim definition |
 

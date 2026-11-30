@@ -80,8 +80,9 @@ MULTIROTOR_NUMBERS = {
     'rate': ('stick frames per second, 20-100', lambda x: 20 <= x <= 100),
 }
 AUTO = 4                              # PX4 custom main mode AUTO, and its submodes
-AUTO_TAKEOFF, AUTO_LOITER, AUTO_LAND = (AUTO, 2), (AUTO, 3), (AUTO, 6)
-AIRBORNE_M = 1.                       # a multirotor above this height has left the ground
+AUTO_TAKEOFF, AUTO_LOITER = (AUTO, 2), (AUTO, 3)
+AIRBORNE_M = .5                       # a multirotor this far above its height at the arming has left the ground
+FORCE_DISARM = 21196                  # MAV_CMD_COMPONENT_ARM_DISARM param 2: disarm also when PX4 says 'not landed'
 ABANDON_SETTLE_S, ABANDON_LIMIT_S = 1.5, 30.   # abandon: a heartbeat this much later must show the disarm; give up
 CENTRED = [0, 0, 500, 0]              # MANUAL_CONTROL z 500: throttle stick centred (no climb, no descent)
 MULTIROTOR_TYPES = (mav.MAV_TYPE_QUADROTOR, mav.MAV_TYPE_HEXAROTOR, mav.MAV_TYPE_OCTOROTOR, mav.MAV_TYPE_TRICOPTER)
@@ -584,6 +585,7 @@ class MultirotorTakeoff(Takeoff):
         self.vehicle = MultirotorVehicle()
         self.pitch_scale = 1.
         self.sticks = list(CENTRED)
+        self.ground = math.nan          # the height reading on the ground, while not yet armed
 
     def script_sees_disarm(self):
         """A running script that watches PX4's disarm itself (it lands): sees_disarm = True on a make_script() object."""
@@ -598,7 +600,7 @@ class MultirotorTakeoff(Takeoff):
         if script.state == 'waiting':
             if self.after_wait_started is None:
                 self.after_wait_started = now
-            ready = (self.streaming and v.fresh(now) and v.armed and (v.mode, v.sub_mode) == AUTO_LOITER
+            ready = (self.streaming and v.fresh(now) and (v.mode, v.sub_mode) == AUTO_LOITER
                      and abs(v.height - a.altitude) <= 1 and abs(v.climb) <= .5 and abs(v.roll) <= 5 and abs(v.pitch) <= 5)
             if not ready:
                 self.after_ready_since = None
@@ -626,17 +628,17 @@ class MultirotorTakeoff(Takeoff):
             self.go('abandon', why)
 
     def abandon_step(self, now, elapsed):
-        """Until a heartbeat shows the disarm: keep asking for it. PX4 refuses a plain disarm once its land detector says
-        'not landed', which it does from the takeoff ramp on, before the lift-off (Commander::disarm; seen 1.9 s after the
-        arming, the lift-off at about 4 s), so PX4's land mode is asked for as well. A heartbeat older than the settle
+        """Until a heartbeat shows the disarm: keep asking for a forced one. PX4 refuses a plain disarm once its land
+        detector says 'not landed', which it does from the takeoff ramp on, before the lift-off (Commander::disarm; about
+        1.9 s after the arming, the lift-off at about 4 s). Its land mode is no way out either: started on the ground it
+        steers by an estimate the ground contact disturbs, and the vehicle tipped over in some SITL runs. The outputs are
+        simulated (SYS_HITL 1 was read back), and fly.py ends every flight the same way. A heartbeat older than the settle
         time proves nothing: an arm request may still be on its way."""
         v = self.vehicle
         self.sticks = list(CENTRED)
         if now >= self.next.get('abandon', -math.inf):      # a key of its own: the first disarm goes out at once
             self.next['abandon'] = now + .5
-            self.command(mav.MAV_CMD_COMPONENT_ARM_DISARM, 0)
-            if elapsed >= .5:
-                self.command(mav.MAV_CMD_DO_SET_MODE, 1, *AUTO_LAND)
+            self.command(mav.MAV_CMD_COMPONENT_ARM_DISARM, 0, FORCE_DISARM)
         if not v.armed and v.seen.get('HEARTBEAT', -math.inf) - self.since >= ABANDON_SETTLE_S:
             self.release(self.reason)
         elif elapsed > ABANDON_LIMIT_S:
@@ -651,6 +653,10 @@ class MultirotorTakeoff(Takeoff):
             self.next['heartbeat'] = now + 1
             self.link.send(mav.MAVLink_heartbeat_message(mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0, 0, 3))
         elapsed = now - self.since
+        if self.state in ('check', 'mode', 'arm') and not v.armed and math.isfinite(v.height):
+            self.ground = v.height       # the EKF height need not be 0 on the ground (the check accepts +-5 m)
+        if self.state == 'climb' and v.height - self.ground > AIRBORNE_M:
+            self.airborne = True
         on_ground = self.state == 'arm' or (self.state == 'climb' and not self.airborne)
         if self.stop and self.state not in ('released', 'abandon'):
             if self.streaming and on_ground:
@@ -720,7 +726,6 @@ class MultirotorTakeoff(Takeoff):
             elif self.arm_asked and now - self.arm_asked > 10 and not v.armed:
                 self.go('abandon', 'PX4 did not arm: ' + ' | '.join(v.texts[-2:]))
         elif self.state == 'climb':
-            self.airborne = self.airborne or v.height > AIRBORNE_M
             if (v.mode, v.sub_mode) == AUTO_LOITER and abs(v.height - a.altitude) <= 1 and abs(v.climb) <= .5:
                 self.go('cruise')
             elif (v.mode, v.sub_mode) not in (AUTO_TAKEOFF, AUTO_LOITER):

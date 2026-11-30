@@ -57,6 +57,7 @@ PY=<python with pymavlink and pyulog>
 ## Known limits
 
 - **The propeller table starts at J = 0.** JSBSim clamps it, so a descending or sideways-tilting rotor sees the static thrust: descents need the hover throttle, and the rotors' roll and pitch damping is about half of what a table to negative J would give (0.35 /s measured; about 0.65 /s by hand). Against PX4's control the difference is small, but a real vehicle's model should extend the table. Kept as JSBSim has it on purpose: this vehicle is for the pipeline.
+- **Three contact points, close to the CG.** The edges of JSBSim's contact triangle pass 4.5 cm from the CG, so about 17° of tilt on the ground tips it over. With simhost's false acceleration on the ground (docs/architecture.md, known limits) PX4's land mode, started on the ground, tipped it in 4 of 120 SITL runs; normal landings did not (60 of 60).
 - **No rotor drag, flapping, ground effect, vortex ring, rotor interaction or battery sag.** JSBSim's propeller uses the axial inflow only (docs/architecture.md, known limits).
 - `DJI_9450.xml` has `version="1.1"`, so its gyroscopic moment has the right sign. A propeller file without a version gets JSBSim's legacy wrong sign (`FGPropeller.h`); `vehicles/testbird/Engines/APC_18x8E.xml` is one.
 - simhost runs at 250 Hz; PX4's multirotor default is `IMU_GYRO_RATEMAX` 800. Rate-loop gains tuned here do not carry over to a real vehicle.

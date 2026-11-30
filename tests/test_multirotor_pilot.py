@@ -19,6 +19,7 @@ from sequence import CommandSequence, Mode, Wait, load_script  # noqa: E402
 TAKEOFF, LOITER, LAND = (4, 2), (4, 3), (4, 6)
 ARM = pilot.mav.MAV_CMD_COMPONENT_ARM_DISARM
 SET_MODE = pilot.mav.MAV_CMD_DO_SET_MODE
+FORCE = 21196
 
 
 class Clock:
@@ -216,6 +217,7 @@ class Sim:
     def __init__(self, folder, state, script=None, **tel):
         self.f = flight(folder, script)
         self.f.streaming = True
+        self.f.ground = 0.0
         self.tel = tel
         telemetry(self.f, self.f.clock.now, **tel)
         self.f.go(state)
@@ -251,6 +253,14 @@ class Case(unittest.TestCase):
 
 
 class Takeoff(Case):
+    def test_parameters_never_read_back(self):
+        for params in ({}, {'SYS_HITL': 1}, {'MIS_TAKEOFF_ALT': 10.0}):
+            s = self.sim('check')
+            s.f.streaming, s.f.vehicle.params = False, dict(params)
+            s.run(7.5)
+            self.assertEqual(s.f.state, 'check', params)
+            self.assertEqual(s.run(1.0).state, 'released', params)
+
     def test_waits_for_the_prearm_checks(self):
         s = self.sim('mode', prearm_ok=False)
         s.run(5)
@@ -321,7 +331,7 @@ class Abandon(Case):
         s = self.stop_in('climb', armed=True, height=0.0)
         s.run(0.1)
         self.assertEqual(s.f.state, 'abandon')
-        self.assertTrue(s.commands(ARM, 0), 'the first disarm goes out at once')
+        self.assertTrue(s.commands(ARM, 0, FORCE), 'the first disarm goes out at once')
 
     def test_telemetry_lost_on_the_ground_keeps_asking(self):
         for state, armed in (('arm', False), ('climb', True)):
@@ -329,7 +339,7 @@ class Abandon(Case):
             s.run(0.1)
             s.run(5, fresh=False)
             self.assertEqual(s.f.state, 'abandon', state)
-            self.assertGreaterEqual(len(s.commands(ARM, 0)), 6, state)
+            self.assertGreaterEqual(len(s.commands(ARM, 0, FORCE)), 6, state)
 
     def test_stop_in_the_air_releases_without_a_disarm(self):
         s = self.sim('climb', mode=4, sub_mode=2, armed=True, height=3.0)
@@ -344,12 +354,13 @@ class Abandon(Case):
         s.run(5, fresh=False)
         self.assertEqual((s.f.state, s.f.reason), ('released', 'telemetry lost'))
 
-    def test_refused_disarm_asks_for_the_landing(self):
+    def test_the_disarm_is_forced_and_no_mode_is_asked_for(self):
         s = self.stop_in('climb', armed=True, height=0.0)
         s.run(3)
         self.assertEqual(s.f.state, 'abandon')
-        self.assertTrue(s.commands(SET_MODE, 1, *LAND))
-        self.assertGreaterEqual(len(s.commands(ARM, 0)), 4)
+        self.assertEqual(s.commands(SET_MODE), [])                # PX4's land mode started on the ground tips it over
+        self.assertGreaterEqual(len(s.commands(ARM, 0, FORCE)), 4)
+        self.assertEqual(len(s.commands(ARM, 0)), len(s.commands(ARM, 0, FORCE)))
         self.assertGreater(len(s.sticks()), 100)                # the keep-alive goes on: no RC loss on top
         self.assertTrue(all((m.x, m.y, m.z, m.r) == (0, 0, 500, 0) for m in s.sticks()))
 
@@ -372,6 +383,40 @@ class Abandon(Case):
         f = s.run(40)
         self.assertEqual(f.state, 'released')
         self.assertNotIn(f.reason, (pilot.STOP, pilot.TAKEOVER, pilot.COMPLETE))     # run() then exits 2
+
+    def test_the_ground_need_not_read_zero(self):
+        for ground in (-3.0, 1.1, 4.0):
+            for height, state in ((ground, 'abandon'), (ground + 0.4, 'abandon'), (ground + 0.6, 'released')):
+                s = self.sim('mode', prearm_ok=False, height=ground)
+                s.run(0.1)
+                s.f.go('arm')
+                s.run(0.1, mode=4, sub_mode=2)
+                s.f.go('climb')
+                s.run(0.1, armed=True, height=height)
+                s.f.stop = True
+                s.run(0.1)
+                self.assertEqual(s.f.state, state, (ground, height))
+
+    def test_the_ground_is_not_read_while_armed(self):
+        s = self.sim('arm', mode=4, sub_mode=2, height=0.0)
+        s.run(0.1)
+        s.run(0.02, armed=True, height=5.0)
+        self.assertEqual(s.f.ground, 0.0)
+
+    def test_an_unknown_ground_counts_as_on_the_ground(self):
+        s = self.sim('climb', armed=True, mode=4, sub_mode=2, height=0.0)
+        s.f.ground = float('nan')
+        s.f.stop = True
+        s.run(0.1)
+        self.assertEqual(s.f.state, 'abandon')
+
+    def test_once_airborne_stays_airborne(self):
+        s = self.sim('climb', armed=True, mode=4, sub_mode=2, height=2.0)
+        s.run(0.1)
+        s.run(0.1, height=0.1)
+        s.f.stop = True
+        s.run(0.1)
+        self.assertEqual((s.f.state, s.commands(ARM)), ('released', []))
 
     def test_ground_station_takeover(self):
         s = self.sim('cruise', mode=4, sub_mode=3, armed=True, height=10.0, pilot=(0, 0, 500, 0))
@@ -427,6 +472,13 @@ class Scripts(Case):
         s = self.cruise(script, 1.0)
         s.run(1, armed=False)
         self.assertEqual((script.state, s.f.reason), ('cancelled', 'PX4 disarmed'))
+
+    def test_disarm_before_a_landing_script_runs(self):
+        script = load_script(TOOLKIT / 'vehicles' / 'F450' / 'commands' / 'hover_land.py')
+        s = self.cruise(script, 1.0)
+        self.assertEqual(script.state, 'waiting')
+        s.run(1, armed=False)
+        self.assertEqual((script.state, s.f.state, s.f.reason), ('cancelled', 'released', 'PX4 disarmed'))
 
     def test_disarm_in_the_climb_and_in_the_loiter(self):
         for state in ('climb', 'loiter'):
@@ -552,6 +604,23 @@ class HoverCheck(unittest.TestCase):
 
     def test_never_disarmed(self):
         self.fails('did not disarm', lambda s, p, l: s['arming_state'].__setitem__(slice(None), 2))
+
+    def test_the_loiter_after_the_disarm_is_no_hover(self):
+        import numpy as np
+        s, p, l = self.flight(hover_s=50.0)
+        t = np.arange(78.0, 200.0, 0.5)
+        for k, v in dict(nav_state=4, arming_state=1, failsafe=0, latest_disarming_reason=6).items():
+            s[k] = np.r_[s[k], np.full(len(t), v)]
+        s['timestamp'] = np.r_[s['timestamp'], t * 1e6]
+        verdict, problems, _, _ = self.verdict(s, p, l)
+        self.assertEqual(verdict, 'FAIL')
+        self.assertTrue(any('less than 60 s' in x for x in problems), problems)
+
+    def test_the_land_mode_after_the_disarm_is_no_landing(self):
+        def change(s, p, l):
+            s['nav_state'][s['nav_state'] == 18] = 5
+            s['nav_state'][s['arming_state'] == 1] = 18
+        self.fails('AUTO_LAND', change)
 
     def test_never_armed(self):
         self.fails('never armed', lambda s, p, l: s['arming_state'].__setitem__(slice(None), 1))
