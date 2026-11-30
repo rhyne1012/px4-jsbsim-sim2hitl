@@ -23,6 +23,7 @@ PX4 (flight control)        JSBSim (flight dynamics)          upstream, locked v
 A vehicle is a JSBSim aircraft folder (`<name>/<name>.xml`, `Engines/`, `Systems/`), plus `vehicle.toml`:
 
 - the JSBSim model name
+- the vehicle type: `type = "multirotor"` makes `tools/vehicle_check.py` run its hover checks instead of level-flight trims (default: fixed-wing)
 - the PX4 airframe and parameter file for each recipe kind
 - the actuator map: PX4 output channel → JSBSim command property, with scale, sign and kind (servo or motor)
 - the default avionics profile

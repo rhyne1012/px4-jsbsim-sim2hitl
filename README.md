@@ -52,7 +52,7 @@ Each vehicle lives in its own repository and pins a version of this project. Thi
 
 ## Supported vehicles
 
-Any vehicle JSBSim can describe is in scope, for example fixed-wing aircraft, multirotors, VTOL aircraft and helicopters. Every interface is to be verified with two test vehicles, one fixed-wing and one quadrotor, so that no interface assumes a particular vehicle type; the fixed-wing (`vehicles/testbird`) exists, the quadrotor is planned. Actual support is what the verification matrix shows: an unverified combination is not supported. **Today the pipeline and its checks cover fixed-wing aircraft only**: the pilot flies a fixed-wing runway takeoff, the vehicle check trims a fixed-wing, and simhost runs at a fixed 250 Hz HIL rate. They are extended when a second vehicle type arrives, not before.
+Any vehicle JSBSim can describe is in scope, for example fixed-wing aircraft, multirotors, VTOL aircraft and helicopters. Every interface is to be verified with two test vehicles, one fixed-wing and one quadrotor, so that no interface assumes a particular vehicle type; the fixed-wing (`vehicles/testbird`) exists; the quadrotor (`vehicles/F450`, JSBSim's own example) has its definition and its JSBSim checks, and has not flown with PX4 yet. Actual support is what the verification matrix shows: an unverified combination is not supported. **Today the pipeline and its checks cover fixed-wing aircraft only**: the pilot flies a fixed-wing runway takeoff, the vehicle check trims a fixed-wing, and simhost runs at a fixed 250 Hz HIL rate. They are extended when a second vehicle type arrives, not before.
 
 ## Features
 

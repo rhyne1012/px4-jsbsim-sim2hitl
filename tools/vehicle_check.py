@@ -2,10 +2,15 @@
 """Sanity checks for a JSBSim vehicle folder: mass properties, rest on the ground, static thrust, level trim.
 
     python3 tools/vehicle_check.py vehicles/testbird [--speeds 12 15 18 22] [--height 100]
+    python3 tools/vehicle_check.py vehicles/F450 [--climb-rates 3 1 -1 -3]
 
 The vehicle folder is a JSBSim aircraft directory (<name>/<name>.xml, Engines/, Systems/). The checks print what JSBSim
 computes; they do not judge the vehicle against fixed limits. Use them to catch generated values that are off by orders of
 magnitude (for example ground springs sized for a full-size aircraft) before the vehicle is used anywhere else.
+
+A vehicle whose vehicle.toml says `type = "multirotor"` gets hover checks instead of level-flight trims: the hover throttle,
+what each motor does to the body rates (its sign, for PX4's control allocation), a flown hover, steady climbs and descents,
+and the roll and yaw rate damping at fixed throttle. They run as simhost runs (1 ms, Adams-Bashforth 2).
 
 Needs the JSBSim Python module (1.3.3), e.g. `pip install jsbsim==1.3.3`, or JSBSIM_PYTHON pointing to an unpacked wheel.
 """
@@ -15,6 +20,7 @@ import math
 import os
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 if os.environ.get('JSBSIM_PYTHON'):
@@ -120,14 +126,200 @@ def fly_level(folder, speed, height, dt, seconds=60.0, average=5.0):
     return out
 
 
+
+# ---- multirotors ---------------------------------------------------------------------------------------------------
+
+def load_multirotor(folder, dt):
+    """The vehicle as simhost runs it: 1 ms steps, Adams-Bashforth 2, the engines running."""
+    fdm = load(folder, dt)
+    for k in ('rate/rotational', 'rate/translational', 'position/rotational', 'position/translational'):
+        fdm['simulation/integrator/' + k] = 3
+    return fdm
+
+
+def set_motors(fdm, props, values):
+    for prop, v in zip(props, values):
+        fdm[prop] = min(1.0, max(0.0, v))
+
+
+def spin_up(folder, props, throttles, dt, height_m=20.0, seconds=1.5):
+    """Motors at `throttles` with the airframe held in place, then released at t = 0 of the next step."""
+    fdm = load_multirotor(folder, dt)
+    start(fdm, height_m, 0.0)
+    fdm['propulsion/set-running'] = -1
+    fdm['forces/hold-down'] = 1
+    set_motors(fdm, props, throttles)
+    run(fdm, seconds)
+    fdm['forces/hold-down'] = 0
+    return fdm
+
+
+def total_thrust(fdm, n):
+    return sum(fdm[f'propulsion/engine[{i}]/thrust-lbs'] for i in range(n)) * LBF
+
+
+def hover_throttle(folder, props, dt):
+    """Equal throttle on every motor whose steady static thrust is the weight (bisection, airframe held)."""
+    lo, hi = 0.0, 1.0
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        fdm = spin_up(folder, props, [mid] * len(props), dt)
+        if total_thrust(fdm, len(props)) < fdm['inertia/mass-slugs'] * 14.5939029 * 9.80665:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+RATES = ('velocities/p-rad_sec', 'velocities/q-rad_sec', 'velocities/r-rad_sec')
+
+
+def motor_response(folder, props, hover, dt, du=0.05, seconds=0.1):
+    """Angular and vertical acceleration per unit throttle of each motor, over `seconds` after a step of `du` from hover."""
+    rows = []
+    for i in range(len(props)):
+        fdm = spin_up(folder, props, [hover] * len(props), dt)
+        u = [hover] * len(props)
+        u[i] += du
+        set_motors(fdm, props, u)
+        run(fdm, seconds)
+        rows.append([fdm[r] / seconds / du for r in RATES] + [fdm['velocities/h-dot-fps'] * FT / seconds / du])
+    return rows          # one row per motor: p', q', r' (rad/s2 per unit throttle), climb acceleration (m/s2 per unit)
+
+
+def pinv(rows):
+    import numpy as np
+    return np.linalg.pinv(np.array(rows).T)
+
+
+def fly_multirotor(folder, props, hover, b_inv, dt, climb=0.0, seconds=20.0, average=5.0, start_height=30.0):
+    """Wings level, `climb` m/s held by a PI on the collective; the motors through the measured response's pseudo-inverse.
+    Returns the averages of the last `average` seconds."""
+    fdm = load_multirotor(folder, dt)
+    start(fdm, start_height, 0.0)
+    fdm['propulsion/set-running'] = -1
+    fdm['forces/hold-down'] = 1
+    set_motors(fdm, props, [hover] * len(props))
+    run(fdm, 1.0)
+    fdm['forces/hold-down'] = 0
+    ci, u, sums, n = 0.0, [hover] * len(props), {}, 0
+    steps = int(round(seconds / dt))
+    for k in range(steps):
+        p, q, r = (fdm[x] for x in RATES)
+        phi, theta = fdm['attitude/phi-rad'], fdm['attitude/theta-rad']
+        vz = fdm['velocities/h-dot-fps'] * FT
+        # attitude 3 rad/s, rates 8 rad/s, yaw rate 2 rad/s; climb 2 rad/s with a slow integral
+        pd = 8.0 * (-3.0 * phi - p)
+        qd = 8.0 * (-3.0 * theta - q)
+        rd = -2.0 * r
+        ci = min(4.0, max(-4.0, ci + 1.0 * (climb - vz) * dt))
+        cmd = [pd, qd, rd, 2.0 * (climb - vz) + ci]
+        u = [hover + sum(float(b_inv[i][j]) * cmd[j] for j in range(4)) for i in range(len(props))]
+        set_motors(fdm, props, u)
+        if not fdm.run():
+            return {'ok': False, 'error': f'stopped at {k * dt:.1f} s'}
+        if k >= steps - int(round(average / dt)):
+            vals = {'climb_m_s': vz, 'throttle_mean': sum(u) / len(u), 'throttle_spread': max(u) - min(u),
+                    'thrust_N': total_thrust(fdm, len(props)), 'phi_deg': math.degrees(phi), 'theta_deg': math.degrees(theta),
+                    'rpm': sum(fdm[f'propulsion/engine[{i}]/propeller-rpm'] for i in range(len(props))) / len(props),
+                    'height_m': fdm['position/h-agl-ft'] * FT,
+                    'drift_m_s': math.hypot(fdm['velocities/v-north-fps'], fdm['velocities/v-east-fps']) * FT}
+            for key, val in vals.items():
+                sums[key] = sums.get(key, 0.0) + val
+            n += 1
+    out = {key: round(val / n, 4) for key, val in sums.items()}
+    out['ok'] = abs(out['climb_m_s'] - climb) < 0.05 and abs(out['phi_deg']) < 1.0 and abs(out['theta_deg']) < 1.0
+    return out
+
+
+def rate_damping(folder, props, hover, b_inv, dt, axis):
+    """Open loop: a 0.1 s motor pulse on one axis, all motors back at hover, 0.4 s for the motors to settle, then the decay
+    rate of that body rate fitted over 0.3 s (1/s, positive = damped). The velocities properties cannot be written."""
+    import numpy as np
+    k = {'roll': 0, 'pitch': 1, 'yaw': 2}[axis]
+    fdm = spin_up(folder, props, [hover] * len(props), dt, height_m=100.0)
+    pulse = 8.0                                        # rad/s2 for 0.1 s
+    set_motors(fdm, props, [hover + float(b_inv[i][k]) * pulse for i in range(len(props))])
+    run(fdm, 0.1)
+    set_motors(fdm, props, [hover] * len(props))
+    run(fdm, 0.4)
+    t, w = [], []
+    for n in range(int(round(0.3 / dt))):
+        t.append(n * dt)
+        w.append(fdm[RATES[k]])
+        fdm.run()
+    if min(abs(x) for x in w) < 1e-3:
+        return {'rate_start_rad_s': round(w[0], 4), 'decay_per_s': None}
+    return {'rate_start_rad_s': round(w[0], 4), 'decay_per_s': round(-float(np.polyfit(t, np.log(np.abs(w)), 1)[0]), 4)}
+
+
+def motor_time_constant(folder, props, hover, dt):
+    """Time for a motor's speed to make 63 % of its change after a 2 % throttle step from hover, airframe held."""
+    fdm = spin_up(folder, props, [hover] * len(props), dt)
+    fdm['forces/hold-down'] = 1
+    w0 = fdm['propulsion/engine[0]/propeller-rpm']
+    set_motors(fdm, props, [hover + 0.02] * len(props))
+    w = []
+    for _ in range(int(round(1.0 / dt))):
+        fdm.run()
+        w.append(fdm['propulsion/engine[0]/propeller-rpm'])
+    target = w0 + 0.632 * (w[-1] - w0)
+    return round(next(i for i, x in enumerate(w) if x >= target) * dt, 4)
+
+
+def multirotor_checks(folder, toml, a, report):
+    props = [m['property'] for m in sorted(toml['actuators'], key=lambda m: m['channel']) if m.get('kind') == 'motor']
+    dt = 0.001
+    fdm = load_multirotor(folder, dt)
+    start(fdm, 1.0, 0.0)
+    mass = fdm['inertia/mass-slugs'] * 14.5939029
+    report['mass'] = {'mass_kg': round(mass, 3), 'weight_N': round(mass * 9.80665, 2),
+                      'inertia_kg_m2': {k: round(fdm[f'inertia/{k}-slugs_ft2'] * SLUG_FT2, 5) for k in ['ixx', 'iyy', 'izz', 'ixz']}}
+    report['motors'] = {'count': len(props), 'properties': props}
+    # rest: dropped from 1 m with the motors stopped
+    start(fdm, 1.0, 0.0)
+    ok = run(fdm, 10.0)
+    report['ground_rest'] = {'ran': ok, 'h_agl_m': round(fdm['position/h-agl-ft'] * FT, 4),
+                             'h_dot_m_s': round(fdm['velocities/h-dot-fps'] * FT, 4), 'theta_deg': round(fdm['attitude/theta-deg'], 2),
+                             'phi_deg': round(fdm['attitude/phi-deg'], 2), 'gear': gear(fdm)}
+    hover = hover_throttle(folder, props, dt)
+    fdm = spin_up(folder, props, [hover] * len(props), dt)
+    t_hover = total_thrust(fdm, len(props))
+    rpm = [round(fdm[f'propulsion/engine[{i}]/propeller-rpm'], 1) for i in range(len(props))]
+    full = spin_up(folder, props, [1.0] * len(props), dt, seconds=3.0)
+    report['hover'] = {'throttle': round(hover, 4), 'thrust_N': round(t_hover, 3), 'rpm_each': rpm,
+                       'current_A_each': round(fdm['propulsion/engine[0]/current-amperes'], 2),
+                       'power_W_total': round(sum(fdm[f'propulsion/engine[{i}]/power-hp'] for i in range(len(props))) * 745.7, 1),
+                       'full_throttle_thrust_N': round(total_thrust(full, len(props)), 2),
+                       'thrust_to_weight': round(total_thrust(full, len(props)) / (mass * 9.80665), 2)}
+    resp = motor_response(folder, props, hover, dt)
+    report['motor_response'] = [{'motor': i + 1, 'property': p, 'p_dot': round(r[0], 2), 'q_dot': round(r[1], 2),
+                                 'r_dot': round(r[2], 3), 'climb_accel_m_s2': round(r[3], 2),
+                                 'px4_signs': {'roll': 'right' if r[0] > 0 else 'left', 'pitch': 'up' if r[1] > 0 else 'down',
+                                               'yaw': 'right' if r[2] > 0 else 'left'}} for i, (p, r) in enumerate(zip(props, resp))]
+    b_inv = pinv(resp)
+    # Same 30 s flights; the starting height puts the averaged last 5 s near 150 m, so air density does not mix in.
+    report['flown_hover'] = fly_multirotor(folder, props, hover, b_inv, dt, seconds=30.0, start_height=150.0)
+    report['climbs'] = [{'climb_command_m_s': c, **fly_multirotor(folder, props, hover, b_inv, dt, climb=c, seconds=30.0, start_height=150.0 - 27.5 * c)}
+                        for c in a.climb_rates if c]
+    report['hover']['motor_time_constant_s'] = motor_time_constant(folder, props, hover, dt)
+    report['damping'] = {ax: rate_damping(folder, props, hover, b_inv, dt, ax) for ax in ('roll', 'pitch', 'yaw')}
+    print(json.dumps(report, indent=1, default=lambda x: None if isinstance(x, float) and math.isnan(x) else x))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('folder')
     p.add_argument('--speeds', type=float, nargs='+', default=[12.0, 15.0, 18.0, 22.0], help='trim airspeeds, m/s')
     p.add_argument('--height', type=float, default=100.0, help='trim height above ground, m')
     p.add_argument('--dt', type=float, default=0.002)
+    p.add_argument('--climb-rates', type=float, nargs='+', default=[3.0, 1.0, -1.0, -3.0], help='multirotor: climbs, m/s')
     a = p.parse_args()
     report = {'jsbsim': jsbsim.__version__, 'vehicle': str(a.folder)}
+    toml_path = Path(a.folder) / 'vehicle.toml'
+    toml = tomllib.loads(toml_path.read_text()) if toml_path.is_file() else {}
+    if toml.get('vehicle', {}).get('type') == 'multirotor':
+        return multirotor_checks(a.folder, toml, a, report)
 
     fdm = load(a.folder, a.dt)
     start(fdm, 1.0, 0.0)
