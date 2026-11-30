@@ -180,6 +180,8 @@ def needs_build(repo, recipe_dir):
         return True, 'make target changed (or not recorded)'
     if build.get('px4_commit') != (info.get('px4') or {}).get('commit'):
         return True, 'PX4 commit changed (or not recorded)'
+    if build.get('px4_commit') != TOOLKIT_PX4['commit']:
+        return True, f'PX4 is not the toolkit\'s ({TOOLKIT_PX4["tag"]}, px4/lock.toml)'
     if build.get('committer') != committer_of(repo):
         return True, 'committer changed'
     recorded = [(p['file'], p.get('repo', '.'), p['sha256']) for p in build.get('patches', [])]
