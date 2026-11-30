@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "role": "hitl",
+  "note": "F450 HITL recipe (SYS_HITL 1), so far flown in SITL only. Firmware: the image of Testbird's recipe (the same PX4, board and no module; its firmware folder is linked). Expected parameters = firmware defaults + airframe + boot + verify_only + set (docs/recipes.md). The airframe section is what PX4's airframe 4001 and rc.mc_defaults set; the boot section is Testbird's (the same board), not read back with this recipe yet.",
+  "firmware": "firmware/firmware.json",
+  "firmware_params": {
+    "file": "firmware/parameters.json.xz",
+    "sha256": "6f982d6740711e898ca43304934908a660b9611a8cf1b522eac5bdc68c20d693"
+  },
+  "fc_owned": {
+    "patterns": [
+      "^CAL_",
+      "^TC_",
+      "^RC\\d+_",
+      "^RC_MAP_",
+      "^RC_CHAN_CNT$",
+      "^SENS_BOARD_",
+      "^SENS_TEMP_ID$",
+      "^BAT\\d_(V_DIV|A_PER_V)$",
+      "^COM_FLIGHT_UUID$",
+      "^LND_FLIGHT_T_(HI|LO)$",
+      "^EKF2_MAG_DECL$",
+      "^MAN_ARM_GESTURE$",
+      "^SENS_DPRES_OFF$",
+      "^SENS_DPRES_ANSC$",
+      "^ASPD_SCALE_\\d$"
+    ],
+    "resolved_names": []
+  },
+  "airframe": {
+    "MAV_TYPE": {
+      "value": 2,
+      "why": "PX4 rc.mc_defaults (param set-default), PX4 v1.18.0"
+    },
+    "IMU_GYRO_RATEMAX": {
+      "value": 800,
+      "why": "PX4 rc.mc_defaults (param set-default), PX4 v1.18.0, because the default is 400"
+    },
+    "RTL_RETURN_ALT": {
+      "value": 30.0,
+      "why": "PX4 rc.mc_defaults (param set-default), PX4 v1.18.0"
+    },
+    "RTL_DESCEND_ALT": {
+      "value": 10.0,
+      "why": "PX4 rc.mc_defaults (param set-default), PX4 v1.18.0"
+    },
+    "EKF2_RNG_FOG": {
+      "value": 1.0,
+      "why": "PX4 rc.mc_defaults (param set-default), PX4 v1.18.0"
+    },
+    "CA_ROTOR_COUNT": {
+      "value": 4,
+      "why": "PX4 4001_quad_x (param set-default), PX4 v1.18.0"
+    },
+    "CA_ROTOR0_PX": {
+      "value": 1.0,
+      "why": "PX4 4001_quad_x (param set-default), PX4 v1.18.0"
+    },
+    "CA_ROTOR0_PY": {
+      "value": 1.0,
+      "why": "PX4 4001_quad_x (param set-default), PX4 v1.18.0"
+    },
+    "CA_ROTOR1_PX": {
+      "value": -1.0,
+      "why": "PX4 4001_quad_x (param set-default), PX4 v1.18.0"
+    },
+    "CA_ROTOR1_PY": {
+      "value": -1.0,
+      "why": "PX4 4001_quad_x (param set-default), PX4 v1.18.0"
+    },
+    "CA_ROTOR2_PX": {
+      "value": 1.0,
+      "why": "PX4 4001_quad_x (param set-default), PX4 v1.18.0"
+    },
+    "CA_ROTOR2_PY": {
+      "value": -1.0,
+      "why": "PX4 4001_quad_x (param set-default), PX4 v1.18.0"
+    },
+    "CA_ROTOR2_KM": {
+      "value": -0.05,
+      "why": "PX4 4001_quad_x (param set-default), PX4 v1.18.0"
+    },
+    "CA_ROTOR3_PX": {
+      "value": -1.0,
+      "why": "PX4 4001_quad_x (param set-default), PX4 v1.18.0"
+    },
+    "CA_ROTOR3_PY": {
+      "value": 1.0,
+      "why": "PX4 4001_quad_x (param set-default), PX4 v1.18.0"
+    },
+    "CA_ROTOR3_KM": {
+      "value": -0.05,
+      "why": "PX4 4001_quad_x (param set-default), PX4 v1.18.0"
+    }
+  },
+  "boot": {
+    "EKF2_MULTI_IMU": {
+      "value": 3,
+      "script": "platforms/nuttx/init/stm32h7/rc.board_arch_defaults (set-default -s)"
+    },
+    "GPS_1_CONFIG": {
+      "value": 0,
+      "script": "ROMFS/px4fmu_common/init.d/rcS, SYS_HITL > 0 branch (param set: HITL disables the real GPS on every boot)"
+    },
+    "MC_AT_EN": {
+      "value": 1,
+      "script": "platforms/nuttx/init/stm32h7/rc.board_arch_defaults (set-default -s)"
+    },
+    "SENS_EN_THERMAL": {
+      "value": 0,
+      "script": "boards/cubepilot/cubeorangeplus/init/rc.board_defaults (set-default): the Cube board disables IMU thermal control"
+    },
+    "SENS_IMU_MODE": {
+      "value": 0,
+      "script": "platforms/nuttx/init/stm32h7/rc.board_arch_defaults (set-default)"
+    },
+    "UAVCAN_ENABLE": {
+      "value": 2,
+      "script": "platforms/nuttx/init/stm32h7/rc.board_arch_defaults (set-default -s)"
+    }
+  },
+  "verify_only": {},
+  "set": {
+    "SYS_AUTOSTART": {
+      "value": 4001,
+      "why": "PX4 Generic Quadcopter airframe (quad X; F450 has no airframe of its own in PX4 v1.18.0)"
+    },
+    "SYS_HITL": {
+      "value": 1,
+      "why": "HITL"
+    },
+    "HIL_ACT_FUNC1": {
+      "value": 101,
+      "why": "motor 1 (front right) on channel 0: vehicle.toml"
+    },
+    "HIL_ACT_FUNC2": {
+      "value": 102,
+      "why": "motor 2 (rear left) on channel 1: vehicle.toml"
+    },
+    "HIL_ACT_FUNC3": {
+      "value": 103,
+      "why": "motor 3 (front left) on channel 2: vehicle.toml"
+    },
+    "HIL_ACT_FUNC4": {
+      "value": 104,
+      "why": "motor 4 (rear right) on channel 3: vehicle.toml"
+    },
+    "MPC_THR_HOVER": {
+      "value": 0.41,
+      "why": "tools/vehicle_check.py: hover throttle 0.408 (the starting value of PX4's hover thrust estimator)"
+    },
+    "MIS_TAKEOFF_ALT": {
+      "value": 10.0,
+      "why": "the takeoff height of the test flight ([pilot] altitude in vehicle.toml)"
+    }
+  }
+}

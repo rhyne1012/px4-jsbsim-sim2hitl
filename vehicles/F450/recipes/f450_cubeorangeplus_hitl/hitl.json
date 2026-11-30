@@ -1,0 +1,5 @@
+{
+  "after": "vehicles/F450/commands/hover_land.py",
+  "check": "vehicles/F450/checks/hover_check.py",
+  "flight_timeout": 240
+}

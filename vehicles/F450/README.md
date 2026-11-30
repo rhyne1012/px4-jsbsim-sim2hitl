@@ -1,6 +1,6 @@
 # F450
 
-The toolkit's quadrotor test vehicle: JSBSim 1.3.3's own example `aircraft/F450`, with PX4 in place of its flight control. Its only job is to run the toolkit end to end (SITL, HITL, deployment) with a multirotor. It does not represent a real DJI F450, and its numbers are not corrected to one. Status: definition and JSBSim checks only; it has no recipe and no pilot yet, and has not flown with PX4.
+The toolkit's quadrotor test vehicle: JSBSim 1.3.3's own example `aircraft/F450`, with PX4 in place of its flight control. Its only job is to run the toolkit end to end (SITL, HITL, deployment) with a multirotor. It does not represent a real DJI F450, and its numbers are not corrected to one. Status: definition, JSBSim checks and one SITL flight (takeoff, 60 s hover, landing: `docs/verification.md`), in still air with ideal sensors; not flown in HITL. Fixed-wing parts of the toolkit (linear models, fast core) do not cover it.
 
 | | |
 |---|---|
@@ -23,6 +23,18 @@ Changed or added:
 - `Systems/esc_commands.xml`: declares the four ESC command properties that `Effectors.xml` reads (in JSBSim's own F450 the flight control writes them). `vehicle.toml` drives them from PX4's motor outputs.
 
 PX4 motor 1–4 (front right, rear left, front left, rear right; 1 and 2 counter-clockwise from above, airframe 4001) are JSBSim engines 0–3 in the same order and spin; `tools/vehicle_check.py` measures each motor's effect on the body rates and they agree with PX4's signs (below).
+
+## Flying it
+
+```sh
+PY=<python with pymavlink and pyulog>
+"$PY" -B tools/fly.py sitl vehicles/F450/recipes/f450_cubeorangeplus_hitl --vehicle vehicles/F450 --instance 9
+```
+
+- `vehicle.toml` `[pilot]`: the takeoff altitude (10 m, also the recipe's `MIS_TAKEOFF_ALT`) and the stick rate. The pilot lets PX4 do the takeoff and the hover (docs/pilot.md, Multirotors).
+- `recipes/f450_cubeorangeplus_hitl`: airframe 4001 (generic quad X, default gains; `HIL_ACT_FUNC1`-`4` = motors 1-4, `MPC_THR_HOVER` 0.41 from the hover check). Its firmware folder is Testbird's (same PX4, board and no module). Nothing in it has been on a flight controller yet.
+- `commands/hover_land.py`, `checks/hover_check.py`: 65 s of hover, PX4's land, PX4's own disarm; the limits are in the check.
+- `recipes/.../params.json` `boot` is Testbird's and not read back from a board with this recipe.
 
 ## Checks
 

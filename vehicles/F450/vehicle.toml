@@ -3,7 +3,7 @@
 [vehicle]
 name = "F450"
 jsbsim_model = "F450"
-type = "multirotor"          # tools/vehicle_check.py: hover checks instead of level-flight trims
+type = "multirotor"          # the pilot and tools/vehicle_check.py: hover instead of a runway and level flight
 
 # HIL_ACTUATOR_CONTROLS channel (0-based) -> JSBSim property. PX4's Motor 1-4 (HIL_ACT_FUNC1-4 = 101-104) are channels
 # 0-3. PX4's quad X numbering (CA_ROTORn_PX/PY, airframe 4001: 1 front right, 2 rear left, 3 front left, 4 rear right;
@@ -43,3 +43,7 @@ properties = [
   "propulsion/engine[0]/thrust-lbs", "propulsion/engine[1]/thrust-lbs",
   "propulsion/engine[2]/thrust-lbs", "propulsion/engine[3]/thrust-lbs",
 ]
+
+[pilot]                      # tools/pilot.py: PX4's takeoff mode, then the command script (docs/pilot.md, Multirotors)
+altitude = 10.0              # m above the takeoff point; the recipe sets MIS_TAKEOFF_ALT to it
+rate = 50

@@ -102,7 +102,7 @@ Python tools in `tools/` drive everything that is not physics:
 | `fc.py` | one flight controller over MAVLink: identity, parameters (exact bytes), SD files (MAVLink FTP), logs, disarm, reboot, recover | [recipes.md](recipes.md) |
 | `deploy.py` | puts a recipe on a flight controller: flash, parameters, boot file, logger topics, one reboot, the proof | [recipes.md](recipes.md) |
 | `sitl_fc.py` | a recipe's SITL FC: PX4 SITL built with its modules and started like the flight controller | [sitl_fc.md](sitl_fc.md) |
-| `pilot.py`, `sequence.py` | the pilot (a fixed-wing takeoff flown with sticks) and the command scripts it runs | [pilot.md](pilot.md) |
+| `pilot.py`, `sequence.py` | the pilot (a fixed-wing takeoff flown with sticks, or a multirotor taken off by PX4) and the command scripts it runs | [pilot.md](pilot.md) |
 | `fly.py` | one test flight of a recipe, SITL or HITL: FC, simhost, pilot, recover, the flight's log, the check | [recipes.md](recipes.md) |
 | `linear.py` | trims, linear models and transfer functions of a fixed-wing vehicle, checked against the nonlinear model; the compare of two such records | its docstring; `linear_model.m` reads them into MATLAB |
 

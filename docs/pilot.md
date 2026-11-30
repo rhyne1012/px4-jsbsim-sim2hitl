@@ -132,6 +132,21 @@ What a script may use; nothing else is part of the contract.
 
 `status.json` reports the script: `after_script`, `after_state` (`disabled`, `waiting`, `running`, `complete`, `failed`, `cancelled`), `after_step` (from 0), `after_reason`.
 
+## Multirotors
+
+A vehicle whose `vehicle.toml` says `type = "multirotor"` is flown by `MultirotorTakeoff`: the sticks stay centred (MANUAL_CONTROL z 500, the keep-alive) throughout, and PX4's own AUTO_TAKEOFF does the takeoff. Its `[pilot]` table holds two numbers: `altitude` (m above the takeoff point; the recipe's `MIS_TAKEOFF_ALT` must equal it, which the pilot reads back) and `rate` (Hz).
+
+| State | What the pilot does | Next |
+|---|---|---|
+| connect, check | as the fixed-wing; reads back `SYS_HITL` and `MIS_TAKEOFF_ALT`; a multirotor (quad, hexa, octo or tri), disarmed, height within ±5 m | all pass |
+| mode | streams the sticks for 1 s, waits for PX4's pre-arm checks, requests AUTO_TAKEOFF until shown | AUTO_TAKEOFF |
+| arm | requests arming | armed; gives up after 10 s |
+| climb | PX4 climbs to `MIS_TAKEOFF_ALT` and switches to AUTO_LOITER by itself | in AUTO_LOITER within 1 m and 0.5 m/s |
+| cruise | hovers with centred sticks; the command script starts once steady for `--after-stable-seconds` (AUTO_LOITER, height within 1 m, climb within 0.5 m/s, roll and pitch within 5°) | — |
+| loiter | centred sticks, as the fixed-wing | — |
+
+A command script that lands watches for the disarm itself (the pilot ticks it after PX4 has disarmed), because PX4 leaves AUTO_LAND for AUTO_LOITER in the same moment as it disarms: `vehicles/F450/commands/hover_land.py`. `INPUT = 'rc'` is refused.
+
 ## Known limits
 
 - **Ground-station takeover through simhost.** The takeover check acts on MANUAL_CONTROL from another system that reaches the pilot's port. simhost's relay passes only the flight controller's messages to its peers, so a ground station's joystick on the relay goes to PX4 and never reaches the pilot: through simhost, this hand-back does not trigger. Keep the ground station's joystick off while the pilot flies; use `stop` instead.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The pilot: a fixed-wing takeoff from a runway, flown like a person with sticks, then a command script.
+"""The pilot: a takeoff (a fixed-wing from a runway, flown like a person with sticks; a multirotor by PX4's own takeoff
+mode), then a command script.
 
     <python with pymavlink> tools/pilot.py takeoff --vehicle <folder> --relay-port 14600 --listen-port 14601 \
         --log-dir <run>/pilot [--after <command script.py>] [--climb-bank 30]
@@ -16,7 +17,10 @@ its sticks are PX4's RC: MANUAL_CONTROL, or RC_CHANNELS_OVERRIDE through the FC'
 says INPUT = 'rc'. Once flying, the sticks go on in every PX4 mode: frozen in OFFBOARD, level flight with altitude hold
 in Stabilized, neutral otherwise, so PX4's RC-loss failsafe never replaces the behaviour under test.
 
-It refuses unless the FC reads back SYS_HITL=1 and reports a fixed-wing that is disarmed on the ground. On the ground,
+A vehicle whose vehicle.toml says type = "multirotor" is flown by MultirotorTakeoff: centred sticks, PX4's AUTO_TAKEOFF,
+then the command script once PX4 holds the takeoff altitude (docs/pilot.md, Multirotors).
+
+It refuses unless the FC reads back SYS_HITL=1 and reports the vehicle type it flies, disarmed on the ground. On the ground,
 a stop or lost telemetry abandons the takeoff (sticks neutral, disarm); in the air it lets go of the sticks. A
 ground station's sticks that reach this pilot's port and move also hand control back. No parameter is written.
 
@@ -68,6 +72,17 @@ NUMBERS = {
     'climb_damping': ('deg of pitch per m/s of climb rate, >= 0', lambda x: x >= 0),
     'rate': ('stick frames per second, 20-100', lambda x: 20 <= x <= 100),
 }
+
+
+# A multirotor's numbers ([pilot] of a vehicle.toml with type = "multirotor").
+MULTIROTOR_NUMBERS = {
+    'altitude': ('m above the takeoff point, 2-100; the recipe\'s MIS_TAKEOFF_ALT must equal it', lambda x: 2 <= x <= 100),
+    'rate': ('stick frames per second, 20-100', lambda x: 20 <= x <= 100),
+}
+AUTO = 4                              # PX4 custom main mode AUTO, and its submodes
+AUTO_TAKEOFF, AUTO_LOITER = (AUTO, 2), (AUTO, 3)
+CENTRED = [0, 0, 500, 0]              # MANUAL_CONTROL z 500: throttle stick centred (no climb, no descent)
+MULTIROTOR_TYPES = (mav.MAV_TYPE_QUADROTOR, mav.MAV_TYPE_HEXAROTOR, mav.MAV_TYPE_OCTOROTOR, mav.MAV_TYPE_TRICOPTER)
 
 
 def clamp(value, low, high):
@@ -545,6 +560,157 @@ class Takeoff:
         return 0 if self.reason in (STOP, TAKEOVER, COMPLETE) else 2
 
 
+class MultirotorVehicle(Vehicle):
+    def fresh(self, now):
+        """As Vehicle.fresh without the airspeed: PX4 sends VFR_HUD.airspeed NaN for a vehicle without an airspeed sensor
+        in use (mavlink VFR_HUD.hpp), and a multirotor runs no airspeed selector."""
+        limits = dict(HEARTBEAT=3., VFR_HUD=1., LOCAL_POSITION_NED=1., ATTITUDE=1.)
+        return (all(now - self.seen.get(kind, -math.inf) <= limit for kind, limit in limits.items())
+                and all(math.isfinite(value) for value in (self.height, self.climb, self.pitch, self.roll)))
+
+
+class MultirotorTakeoff(Takeoff):
+    """A multirotor: centred sticks throughout; PX4's AUTO_TAKEOFF does the takeoff and PX4 holds the position after it.
+    States: connect, check, mode, arm, climb, cruise (hover; the command script runs here), loiter, abandon, released."""
+
+    def __init__(self, args, link, clock):
+        args.cruise_throttle = .5       # the throttle stick's centre, where a command sequence's 'loiter' end leaves it
+        super().__init__(args, link, clock)
+        self.vehicle = MultirotorVehicle()
+        self.pitch_scale = 1.
+        self.sticks = list(CENTRED)
+
+    def after_step(self, now):
+        """Run the --after script once the takeoff is complete and the hover steady; also when PX4 has disarmed (a script
+        that lands sees the disarm). True while it runs."""
+        script, v, a = self.after_sequence, self.vehicle, self.a
+        if script is None or script.state not in ('waiting', 'running'):
+            return False
+        if script.state == 'waiting':
+            if self.after_wait_started is None:
+                self.after_wait_started = now
+            ready = (self.streaming and v.fresh(now) and v.armed and (v.mode, v.sub_mode) == AUTO_LOITER
+                     and abs(v.height - a.altitude) <= 1 and abs(v.climb) <= .5 and abs(v.roll) <= 5 and abs(v.pitch) <= 5)
+            if not ready:
+                self.after_ready_since = None
+            elif self.after_ready_since is None:
+                self.after_ready_since = now
+            if ready and now - self.after_ready_since >= a.after_stable_seconds:
+                script.begin()
+                print('Command script started: ' + script.name, flush=True)
+            elif now - self.after_wait_started >= a.after_timeout:
+                script.state, script.reason = 'failed', 'command script readiness timed out'
+                self.release(script.reason)
+                return True
+        if script.state == 'running':
+            script.tick(self, now)
+            return True
+        return False
+
+    def step(self, now, dt):
+        v, a = self.vehicle, self.a
+        self.dt = dt
+        for message in self.link.receive():
+            v.update(message, now)
+        if now >= self.next['heartbeat']:
+            self.next['heartbeat'] = now + 1
+            self.link.send(mav.MAVLink_heartbeat_message(mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0, 0, 3))
+        elapsed = now - self.since
+        if self.stop and self.state not in ('released', 'abandon'):
+            if self.streaming and self.state == 'arm':
+                self.go('abandon', self.stop_reason)
+            else:
+                self.release(self.stop_reason)
+        elif self.streaming and self.pilot_takeover(now):
+            self.release(TAKEOVER)
+        elif self.streaming and not v.fresh(now):
+            if self.state == 'arm':
+                self.go('abandon', 'telemetry lost')
+            else:
+                self.release('telemetry lost')
+        elif self.state == 'connect':
+            if v.fresh(now):
+                self.go('check')
+            elif elapsed > 15:
+                self.release('no fresh telemetry through the relay')
+        elif self.state == 'check':
+            names = ('SYS_HITL', 'MIS_TAKEOFF_ALT')
+            if now >= self.next['param']:
+                self.next['param'] = now + .5
+                for name in names:
+                    if name not in v.params:
+                        self.request_param(name)
+            if 'SYS_HITL' in v.params and v.params['SYS_HITL'] != 1:
+                self.release(f'SYS_HITL={v.params["SYS_HITL"]}: not a HIL flight controller, refusing')
+            elif all(n in v.params for n in names):
+                if abs(float(v.params['MIS_TAKEOFF_ALT']) - a.altitude) > .01:
+                    self.release(f'MIS_TAKEOFF_ALT {v.params["MIS_TAKEOFF_ALT"]} is not [pilot] altitude {a.altitude:g}')
+                elif v.vehicle_type not in MULTIROTOR_TYPES:
+                    self.release(f'the FC is not a multirotor (MAV_TYPE {v.vehicle_type})')
+                elif v.armed or abs(v.height) > 5:
+                    self.release('not disarmed on the ground: the takeoff starts only from the ground')
+                elif self.rc_mode:
+                    self.release("INPUT = 'rc' is not supported for a multirotor")
+                else:
+                    self.streaming = True
+                    self.go('mode')
+            elif elapsed > 8:
+                self.release('SYS_HITL / MIS_TAKEOFF_ALT could not be read back')
+        elif self.state == 'mode':
+            # Sticks are established first. AUTO_TAKEOFF is refused until PX4 has a position and home: wait for the
+            # pre-arm checks (as the fixed-wing pilot does before arming), then ask for the mode.
+            if elapsed < 1:
+                pass
+            elif (v.mode, v.sub_mode) == AUTO_TAKEOFF:
+                self.go('arm')
+            elif v.prearm_ok is not False and now >= self.next['command']:
+                self.next['command'] = now + 1
+                self.command(mav.MAV_CMD_DO_SET_MODE, 1, *AUTO_TAKEOFF)
+            elif elapsed > PREARM_WAIT_S + 10:
+                self.release('PX4 did not enter AUTO_TAKEOFF' + (': ' + ' | '.join(v.texts[-2:]) if v.texts else ''))
+        elif self.state == 'arm':
+            if v.armed:
+                self.go('climb')
+            elif now >= self.next['command']:
+                self.next['command'] = now + 1.5
+                self.command(mav.MAV_CMD_COMPONENT_ARM_DISARM, 1)
+                self.arm_asked = self.arm_asked or now
+            if (v.mode, v.sub_mode) != AUTO_TAKEOFF and not v.armed:
+                self.go('abandon', f'PX4 left AUTO_TAKEOFF (mode {v.mode}/{v.sub_mode})')
+            elif self.arm_asked and now - self.arm_asked > 10 and not v.armed:
+                self.go('abandon', 'PX4 did not arm: ' + ' | '.join(v.texts[-2:]))
+        elif self.state == 'climb':
+            self.airborne = self.airborne or v.height > 1
+            if (v.mode, v.sub_mode) == AUTO_LOITER and abs(v.height - a.altitude) <= 1 and abs(v.climb) <= .5:
+                self.go('cruise')
+            elif (v.mode, v.sub_mode) not in (AUTO_TAKEOFF, AUTO_LOITER):
+                self.release(f'PX4 left the takeoff (mode {v.mode}/{v.sub_mode})')
+            elif elapsed > 60:
+                self.release(f'takeoff not complete after 60 s (height {v.height:.1f} m, mode {v.mode}/{v.sub_mode})')
+        elif self.state == 'cruise':
+            if self.after_step(now):
+                pass                                            # the command script owns the flight for this tick
+            else:
+                self.sticks = list(CENTRED)
+        elif self.state == 'abandon':
+            self.sticks = [0, 0, 0, 0]
+            if now >= self.next['command'] and v.armed:
+                self.next['command'] = now + 1
+                self.command(mav.MAV_CMD_COMPONENT_ARM_DISARM, 0)
+            if not v.armed or elapsed > 5:
+                self.release(self.reason)
+
+        script = self.after_sequence
+        running = bool(script and script.state == 'running')
+        if self.state in ('climb', 'cruise', 'loiter') and not v.armed and not running:
+            self.release('PX4 disarmed')
+        elif self.state == 'loiter' and not running:
+            self.sticks = list(CENTRED)                         # PX4 navigates; the keepalive
+        if self.streaming and not self.transmitter_off():
+            self.link.send(mav.MAVLink_manual_control_message(TARGET[0], *self.sticks, 0))
+        self.report(now)
+
+
 def status(args):
     clock = simclock.from_env(sync=False)   # only the flying pilot gates the simulation
     try:
@@ -572,17 +738,31 @@ def status(args):
     return 0 if vehicle.fresh(now) else 2
 
 
+def vehicle_toml(args):
+    """The vehicle folder's vehicle.toml (or {} when no --vehicle), and its path."""
+    if not args.vehicle:
+        return {}, None
+    where = Path(args.vehicle).expanduser().resolve() / 'vehicle.toml'
+    return tomllib.loads(where.read_text()), where
+
+
+def is_multirotor(args):
+    return vehicle_toml(args)[0].get('vehicle', {}).get('type') == 'multirotor'
+
+
 def pilot_numbers(args):
-    """The automation numbers: the command line over the vehicle's [pilot] table; {name: value}, {name: source}."""
+    """The automation numbers: the command line over the vehicle's [pilot] table; {name: value}, {name: source}. A
+    multirotor has its own set (MULTIROTOR_NUMBERS)."""
     table, where = {}, None
+    known = MULTIROTOR_NUMBERS if is_multirotor(args) else NUMBERS
     if args.vehicle:
-        where = Path(args.vehicle).expanduser().resolve() / 'vehicle.toml'
-        table = tomllib.loads(where.read_text()).get('pilot', {})
-        unknown = sorted(set(table) - set(NUMBERS))
+        toml, where = vehicle_toml(args)
+        table = toml.get('pilot', {})
+        unknown = sorted(set(table) - set(known))
         if unknown:
             raise ValueError(f'{where} [pilot]: unknown keys {", ".join(unknown)}')
     values, sources = {}, {}
-    for name, (_, accepted) in NUMBERS.items():
+    for name, (_, accepted) in known.items():
         given = getattr(args, name)
         if given is not None:
             values[name], sources[name] = given, 'command line'
@@ -593,8 +773,8 @@ def pilot_numbers(args):
         value = values[name]
         if not (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
                 and accepted(value)):
-            raise ValueError(f'{name} = {value!r} ({sources[name]}): {NUMBERS[name][0]}')
-    missing = [name for name in NUMBERS if name not in values]
+            raise ValueError(f'{name} = {value!r} ({sources[name]}): {known[name][0]}')
+    missing = [name for name in known if name not in values]
     if missing:
         raise ValueError('missing automation numbers: ' + ', '.join(missing) + ' (the vehicle.toml [pilot] table of '
                          '--vehicle, or --' + ' / --'.join(m.replace('_', '-') for m in missing) + ')')
@@ -608,7 +788,7 @@ def main():
     p.add_argument('--relay-port', type=int, help="simhost's --relay-port (takeoff, status)")
     p.add_argument('--listen-port', type=int, help="this pilot's own UDP port (takeoff, status)")
     p.add_argument('--vehicle', help='vehicle folder whose vehicle.toml has the [pilot] table (takeoff)')
-    for name, (text_, _) in NUMBERS.items():
+    for name, (text_, _) in {**MULTIROTOR_NUMBERS, **NUMBERS}.items():
         p.add_argument('--' + name.replace('_', '-'), type=float, help=f'[pilot] {name}: {text_}')
     p.add_argument('--climb-bank', type=float, default=0., help='deg, positive right: climb and wait for --after in '
                    f'a banked circle from {BANK_FROM_M} m, level off heading home; 0 climbs straight')
@@ -645,7 +825,7 @@ def main():
     except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
         p.error(str(exc))
     vars(args).update(numbers)
-    args.numbers = {name: dict(value=numbers[name], source=sources[name]) for name in NUMBERS}
+    args.numbers = {name: dict(value=numbers[name], source=sources[name]) for name in numbers}
     args.after_sequence = None
     if args.after:
         try:
@@ -664,7 +844,7 @@ def main():
         return 2
     print('Pilot numbers: ' + ', '.join(f'{k}={v["value"]:g} ({v["source"]})' for k, v in args.numbers.items())
           + f'; climb_bank={args.climb_bank:g}; clock: {"simulated" if clock.simulated else "wall"}', flush=True)
-    flight = Takeoff(args, link, clock)
+    flight = (MultirotorTakeoff if is_multirotor(args) else Takeoff)(args, link, clock)
 
     def interrupt(_signum, _frame):
         flight.stop = True
