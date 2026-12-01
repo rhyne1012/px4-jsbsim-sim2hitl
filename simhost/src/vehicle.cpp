@@ -76,10 +76,20 @@ bool Vehicle::step(int substeps) {
   return true;
 }
 
-Truth Vehicle::truth() const {
+void Vehicle::imu(double rate_inertial_rad_s[3], double specific_force_m_s2[3]) const {
   const Nodes &n = *n_;
   const double m_slug = n.mass->getDoubleValue();
   const auto sf = [&](SGPropertyNode *f) { return f->getDoubleValue() / m_slug * FT; };  // lbf/slug = ft/s2
+  rate_inertial_rad_s[0] = n.pi->getDoubleValue();
+  rate_inertial_rad_s[1] = n.qi->getDoubleValue();
+  rate_inertial_rad_s[2] = n.ri->getDoubleValue();
+  specific_force_m_s2[0] = sf(n.fx);
+  specific_force_m_s2[1] = sf(n.fy);
+  specific_force_m_s2[2] = sf(n.fz);
+}
+
+Truth Vehicle::truth() const {
+  const Nodes &n = *n_;
   Truth t{};
   t.time_s = n.t->getDoubleValue();
   t.lat_deg = n.lat->getDoubleValue();
@@ -92,12 +102,7 @@ Truth Vehicle::truth() const {
   t.roll_rad = n.phi->getDoubleValue();
   t.pitch_rad = n.theta->getDoubleValue();
   t.yaw_rad = n.psi->getDoubleValue();
-  t.rate_inertial_rad_s[0] = n.pi->getDoubleValue();
-  t.rate_inertial_rad_s[1] = n.qi->getDoubleValue();
-  t.rate_inertial_rad_s[2] = n.ri->getDoubleValue();
-  t.specific_force_m_s2[0] = sf(n.fx);
-  t.specific_force_m_s2[1] = sf(n.fy);
-  t.specific_force_m_s2[2] = sf(n.fz);
+  imu(t.rate_inertial_rad_s, t.specific_force_m_s2);
   t.pressure_pa = n.p->getDoubleValue() * PSF;
   t.temperature_k = n.T->getDoubleValue() * 5.0 / 9.0;
   t.dynamic_pressure_pa = n.qbar->getDoubleValue() * PSF;

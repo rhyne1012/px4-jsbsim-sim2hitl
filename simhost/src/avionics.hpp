@@ -13,12 +13,31 @@ namespace simhost {
 struct AvionicsProfile {
   double accel_noise_m_s2 = 0.05;
   double gyro_noise_rad_s = 0.003;
+  // The IMU's range: a reading beyond it stays at the limit, as a real IMU's does. PX4's simulated IMU (SITL) has the same
+  // range, but puts the value into 16 bits without a limit: 27 g of a touchdown would come out as 5 g the other way.
+  // Just inside, because +16 g itself is one too many for 16 bits.
+  double accel_range_m_s2 = 15.99 * 9.80665;
+  double gyro_range_rad_s = 1999.0 * 0.017453292519943295;
   double mag_noise_gauss = 0.002;
   double baro_noise_pa = 1.5;
   double diff_pressure_noise_pa = 0.5;
   double gps_period_s = 0.1;
   double gps_eph_m = 0.5, gps_epv_m = 0.8;
   unsigned seed = 1;
+};
+
+// The IMU's sample: the mean of the physics frames since the last sample, as a real IMU integrates over its period
+// instead of looking at one instant. It matters on the ground: JSBSim's ground friction with Adams-Bashforth 2 makes
+// the velocity of a vehicle at rest change sign every frame and never decay (docs/architecture.md). One frame out of
+// four is then always the same half of that oscillation, a constant acceleration that does not exist; the mean is 0.
+class ImuWindow {
+ public:
+  void add(const Vehicle &v);   // after every physics frame
+  Truth sample(Truth t);        // `t` with the mean in place of the instant; the next window starts
+
+ private:
+  double rate_[3] = {}, force_[3] = {};
+  int n_ = 0;
 };
 
 class Avionics {
