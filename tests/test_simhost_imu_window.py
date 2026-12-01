@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""simhost's IMU: the mean over its sample period, within its range; against a fake PX4 in lockstep.
+"""simhost's IMU: the mean over its sample period on the ground, the last frame in the air, within its range.
 
     <python with pymavlink> tests/test_simhost_imu_window.py build/simhost/simhost vehicles <scratch dir>
 
-JSBSim's ground friction with Adams-Bashforth 2 leaves a vehicle at rest with a velocity that changes sign every physics
-frame and does not decay. How large it is depends on how the vehicle touched down. An IMU that reads one frame in four
-sees the same half of it every time.
+A fake PX4 in lockstep. JSBSim's ground friction with Adams-Bashforth 2 leaves a vehicle at rest with a velocity that
+changes sign every physics frame and does not decay. How large it is depends on how the vehicle touched down. An IMU that
+reads one frame in four sees the same half of it every time.
   - At rest: Testbird dropped from 0, 6 and 16 cm. The accelerometer is gravity in the recorded attitude to 0.02 m/s2,
     the gyro 0 to 0.0003 rad/s, whatever the drop (with one frame in four: 0.23 m/s2 too much after the 6 cm drop).
   - Moving: from the recorded state at 2 s, the gyro and the accelerometer alone are integrated through a takeoff roll, a
     pull-up and a roll to 6 s (an inertial navigation without aiding). The end is the recorded attitude to 0.15 deg and
     the recorded velocity to 0.05 m/s: a window that keeps old frames, has the wrong length or mixes axes is not.
+  - In the air: F450 starts to tumble at 200 m. Every gyro reading is the recorded rate of the same instant (to 0.02 rad/s,
+    the noise is 0.003): the mean would be 1.5 ms old, up to 0.1 rad/s here.
   - Range: Testbird dropped 3 m (more than 16 g at the touchdown) and F450 in a tumble (more than 2000 deg/s):
     the readings stop at the limit with the right sign, and fit the 16 bits of PX4's simulated IMU. Without the limit a
     vehicle repository's aircraft (a 14 cm drop, 27 g) started with PX4's estimate upside down in 18 of 40 SITL starts.
@@ -152,8 +154,15 @@ def main():
     print(f'dropped 3 m: z acceleration {min(z) / 9.80665:.3f} to {max(z) / 9.80665:.3f} g, {sum(x < -15.9 * 9.80665 for x in z)} samples at the limit')
     assert sum(x < -15.9 * 9.80665 for x in z) >= 2, 'the touchdown does not reach the limit: no check'
     assert max(z) < 5.0, 'a reading beyond the range has the wrong sign'
-    flips, _ = fly(exe, str(vehicles / 'F450'), str(scratch / 'tumble.csv'), 200.0, 2.0,
+    flips, rows = fly(exe, str(vehicles / 'F450'), str(scratch / 'tumble.csv'), 200.0, 2.0,
                    lambda t: [0.0, 1.0, 1.0, 0.0] + [0.0] * 12, MOTORS)
+    truth = {round(r['t_s'], 3): (r['p_rad_s'], r['q_rad_s'], r['r_rad_s']) for r in rows if abs(r['p_rad_s']) < 30.0}
+    late = max(abs(g - w) for s in flips if round(s[0], 3) in truth for g, w in zip(s[4:], truth[round(s[0], 3)]))
+    fast = max(abs(b[4] - a[4]) / 0.004 for a, b in zip(flips, flips[1:]))
+    print(f'F450 in the air: gyro against the rate of the same instant {late:.4f} rad/s, roll acceleration up to {fast:.0f} rad/s2 '
+          f'({len(truth)} instants)')
+    assert len(truth) > 5 and fast > 60, 'the tumble is too slow: no check'
+    assert late < 0.02, 'the gyro of a vehicle in the air is not the last frame'
     p = [s[4] for s in flips]
     print(f'F450 tumbling: roll rate {math.degrees(min(p)):.1f} to {math.degrees(max(p)):.1f} deg/s')
     assert max(p) > math.radians(1998), 'the tumble does not reach the limit: no check'

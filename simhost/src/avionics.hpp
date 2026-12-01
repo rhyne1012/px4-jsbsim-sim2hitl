@@ -26,18 +26,21 @@ struct AvionicsProfile {
   unsigned seed = 1;
 };
 
-// The IMU's sample: the mean of the physics frames since the last sample, as a real IMU integrates over its period
-// instead of looking at one instant. It matters on the ground: JSBSim's ground friction with Adams-Bashforth 2 makes
-// the velocity of a vehicle at rest change sign every frame and never decay (docs/architecture.md). One frame out of
-// four is then always the same half of that oscillation, a constant acceleration that does not exist; the mean is 0.
+// The IMU's sample. In the air it is the last physics frame. While the vehicle touched the ground in any frame since the
+// last sample it is the mean of those frames: JSBSim's ground friction with Adams-Bashforth 2 makes the velocity of a
+// vehicle at rest change sign every frame and never decay (docs/architecture.md). One frame out of four is then always the
+// same half of that oscillation, a constant acceleration that does not exist; the mean is 0. Not in the air, where there
+// is nothing to remove: the mean is 1.5 ms older, and a vehicle with little margin feels it (a vehicle repository's
+// unstable aircraft oscillated in 8 of 40 SITL flights with the mean everywhere, in 0 of 40 without).
 class ImuWindow {
  public:
   void add(const Vehicle &v);   // after every physics frame
-  Truth sample(Truth t);        // `t` with the mean in place of the instant; the next window starts
+  Truth sample(Truth t);        // `t`, the truth after the last frame, with the IMU's values; the next window starts
 
  private:
   double rate_[3] = {}, force_[3] = {};
   int n_ = 0;
+  bool contact_ = false;
 };
 
 class Avionics {

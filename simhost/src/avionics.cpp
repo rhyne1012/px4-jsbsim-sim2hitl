@@ -27,10 +27,11 @@ void ImuWindow::add(const Vehicle &v) {
     force_[i] += force[i];
   }
   ++n_;
+  contact_ = contact_ || v.ground_contact();
 }
 
 Truth ImuWindow::sample(Truth t) {
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; contact_ && i < 3; ++i) {
     t.rate_inertial_rad_s[i] = rate_[i] / n_;
     t.specific_force_m_s2[i] = force_[i] / n_;
   }
