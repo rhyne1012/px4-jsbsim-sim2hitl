@@ -13,7 +13,7 @@ then:
    on its first boot. PX4's own uploader (<PX4 tree>/Tools/px4_uploader.py) writes the image, with one retry for a
    board left in its bootloader. Then the FC must report the recipe's identity (board, PX4 hash, NuttX hash), which
    is recorded in the board record (~/.cache/px4-jsbsim-sim2hitl/v2/boards/<uid>.json), which notes which image went onto
-   this board; the recipe's files are not changed.
+   this board (marked unconfirmed from before the upload until then); the recipe's files are not changed.
    --reuse needs proof that the board already runs this recipe's image. The identity the FC reports is not enough:
    it names the PX4 and NuttX commits only, so two recipes with the same patches but different external modules (or
    a changed module) report the same identity. So --reuse requires the image to be current (built from the recipe's
@@ -183,7 +183,7 @@ class Deploy:
                   sd={p: {'fc': sha(sd[p]), 'recipe': sha(d)} for p, d in self.wanted_sd().items()})
         return version, before, sd
 
-    def flash(self, sd):
+    def flash(self, sd, uid):
         r = self.recipe
         wanted, why = px4build.needs_build(r.repo, r.dir)
         if wanted:
@@ -201,6 +201,12 @@ class Deploy:
             raise RuntimeError(f'{uploader} not found (PX4 v1.18 or later)')
         port = os.path.realpath(self.a.link)
         self.fc.close()
+        # From here on the old record is no proof any more: the upload may succeed and this tool still end before it writes
+        # the new one (no reconnect, killed), and the identity does not tell recipes apart that differ only in modules.
+        BOARDS.mkdir(parents=True, exist_ok=True)
+        (BOARDS / f'{uid}.json').write_text(json.dumps({
+            'uid': uid, 'recipe': f'{r.name} (flash started, not confirmed)', 'image_sha256': 'unconfirmed',
+            'flash_started_utc': utc(), 'run': str(self.run)}, indent=1) + '\n')
         attempts = []
         for attempt in (1, 2):
             log = self.run / f'flash_{attempt}.log'
@@ -227,7 +233,6 @@ class Deploy:
         if problems:
             raise RuntimeError('after flashing the FC does not report the recipe firmware: ' + '; '.join(problems))
         info = json.loads(r.firmware_info_path.read_text())   # read only: the recipe files are not changed by a flash
-        BOARDS.mkdir(parents=True, exist_ok=True)
         (BOARDS / f'{version.get("uid")}.json').write_text(json.dumps({
             'uid': version.get('uid'), 'board_version': version.get('board_version'), 'recipe': r.name,
             'recipe_dir': str(r.dir), 'repo': str(r.repo), 'image': r.image.name,
@@ -323,7 +328,7 @@ class Deploy:
             self.role_gate(version)
             self.report['sys_hitl_before'] = self.safe_to_write(version)
             if self.mode == 'flash':
-                self.flash(sd)
+                self.flash(sd, version.get('uid'))
             else:
                 problems = self.reuse_problems(version)
                 if problems:

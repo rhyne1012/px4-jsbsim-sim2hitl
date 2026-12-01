@@ -32,13 +32,24 @@ pilot's [pilot] numbers). Steps:
      be newer than the newest before the flight. SITL: only a log file that appeared after simhost started counts.
   5. The check on that ULog: <python> -B <repo>/<check> <ulog> --out <check.json>, which writes {"verdict": ...}.
 
+SIGINT, SIGTERM and SIGHUP, sent to the runner or to its process group (Ctrl-C, a closed terminal), do not end it: it
+notes them, and the flight stops at the next look and goes on to the force disarm, steps 4 and 5 and the summary, with
+the verdict FAIL. What it starts runs in sessions of its own, so a deploy that is writing is let finish (a signal sent to
+the deploy itself still ends it; its board record then says unconfirmed). Reports that cannot be written (nobody reads
+stdout any more, a full disk) are dropped and stop nothing. A killed runner (SIGKILL) does none of this: the flight
+controller stays as it is, and simhost and the pilot end too (the pilot about 10 s later in lockstep).
+
+simhost is built before the flight when its sources changed (cmake decides; nothing to do otherwise).
+
 PASS needs a check result written by this run with verdict PASS and the check's exit 0, the pilot's exit 0 and the
 script's after_state complete. simhost's own summary (simulated time, lockstep waits that timed out and when the first
-one did, late steps) is in summary.json "simhost". Everything lands in --out
+one did, late steps, the longest gap in the FC's actuator outputs while armed) is in summary.json "simhost". Everything lands in --out
 (default ~/.cache/px4-jsbsim-sim2hitl/v2/runs/<UTC>_<sitl|hitl>_<repo>_<recipe>/): events.json, summary.json, simhost.csv,
 the pilot's folder, the FC log and the check.
 """
 import argparse
+import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -63,6 +74,9 @@ from paths import cache  # noqa: E402
 
 CACHE = cache()
 SIMHOST = TOOLKIT / 'build' / 'simhost' / 'simhost'
+# HITL: the longest time without actuator outputs while armed (PX4 sends them at 200 Hz). A longer gap means the physics
+# flew on frozen outputs. Only a lost stream, not a quality limit: proposed, a person sets it.
+ACTUATOR_GAP_LIMIT_MS = 500.0
 
 
 def ports(mode, instance):
@@ -112,20 +126,48 @@ def keep_changes(path, out, name):
 
 def simhost_problems(sim, mode):
     """A flight is evidence only if simhost kept time: in lockstep (SITL) no wait may have timed out, in real time
-    (HITL) no step may have been late."""
+    (HITL) no step may have been late and the FC's actuator outputs may not have stopped while armed."""
     if sim is None:
         return ['no simhost summary']
     out = [f'{sim["lockstep_waits_timed_out"]} lockstep waits timed out'] if sim.get('lockstep_waits_timed_out') else []
     if mode == 'hitl' and sim.get('late_steps'):
         out.append(f'{sim["late_steps"]} late steps (max lateness {sim.get("max_lateness_ms")} ms)')
+    if mode == 'hitl':
+        gap = sim.get('max_actuator_gap_ms')
+        if gap is None:
+            out.append('simhost reports no actuator gap: build it again')
+        elif gap > ACTUATOR_GAP_LIMIT_MS:
+            out.append(f'no actuator outputs from the FC for {gap:.0f} ms while armed (limit {ACTUATOR_GAP_LIMIT_MS:.0f} ms)')
     return out
 
 
 def verdict(summary):
     ok = (not summary.get('simhost_problems') and summary['check'].get('verdict') == 'PASS'
           and summary['check'].get('checker_exit') == 0 and summary.get('pilot_exit') == 0
-          and summary.get('after_state') == 'complete' and 'error' not in summary and 'error_after' not in summary)
+          and summary.get('after_state') == 'complete' and 'error' not in summary and 'error_after' not in summary
+          and not summary.get('interrupted'))
     return 'PASS' if ok else 'FAIL'
+
+
+def build_simhost():
+    """Bring simhost up to date with its sources, so that what flies is what is checked out. The build itself decides what
+    is current: file times alone cannot (a file that is not compiled). Why it failed, or None."""
+    with open(SIMHOST.parent / 'fly.lock', 'w') as lock:   # runs side by side: one build at a time
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            r = subprocess.run(['cmake', '--build', str(SIMHOST.parent)], capture_output=True, text=True)
+        except OSError as e:
+            return str(e)
+    return None if r.returncode == 0 else (r.stdout + r.stderr).strip()[-600:]
+
+
+LIBC = ctypes.CDLL(None)
+
+
+def end_with_runner():
+    """In simhost and the pilot before they start: SIGTERM when the runner is gone (prctl PR_SET_PDEATHSIG, Linux). In
+    sessions of their own they would outlive a killed runner and fly on with nobody watching."""
+    LIBC.prctl(1, signal.SIGTERM)
 
 
 class Run:
@@ -147,16 +189,33 @@ class Run:
         self.py = sys.executable
         self.newest_before = None
         self.logs_seen = set()
+        self.interrupted = None   # the signal that asked the runner to stop
+        self.simhost_sha256 = None
+
+    def on_signal(self, number, _frame):
+        self.interrupted = self.interrupted or signal.Signals(number).name
+
+    def stop_if_asked(self):
+        if self.interrupted:
+            raise RuntimeError(f'stopped by {self.interrupted}')
 
     def event(self, what, **data):
+        """Report an event. It never raises: a report that cannot be written (the terminal or the reader of stdout is gone,
+        the disk is full) must not keep the force disarm or the recover from running."""
         row = {'wall_s': round(time.monotonic() - self.t0, 2), 'event': what, **data}
         self.events.append(row)
-        print(json.dumps(row, default=str), flush=True)
-        (self.out / 'events.json').write_text(json.dumps(self.events, indent=1, default=str) + '\n')
+        try:
+            print(json.dumps(row, default=str), flush=True)
+        except (OSError, ValueError):
+            sys.stdout = open(os.devnull, 'w')   # also for what the libraries print
+        try:
+            (self.out / 'events.json').write_text(json.dumps(self.events, indent=1, default=str) + '\n')
+        except OSError:
+            pass
 
     def sh(self, cmd, timeout=1800, check=True, log=None):
         self.event('run', cmd=' '.join(map(str, cmd)))
-        r = subprocess.run(list(map(str, cmd)), capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(list(map(str, cmd)), capture_output=True, text=True, timeout=timeout, start_new_session=True)
         if log:
             with open(self.out / log, 'a') as f:
                 f.write(r.stdout + r.stderr)
@@ -312,13 +371,15 @@ class Run:
         else:
             sim += ['--serial', self.a.link, '--baud', str(self.a.baud)]
         sim += simhost_vehicle_args(toml, [str(c) for c in self.configs], self.a.at)
+        self.simhost_sha256 = sha256(SIMHOST)
         self.procs['simhost'] = subprocess.Popen(sim, stdout=subprocess.DEVNULL, stderr=open(self.out / 'simhost.log', 'w'),
-                                                 env=env)
+                                                 env=env, start_new_session=True, preexec_fn=end_with_runner)
         self.event('simhost started', cmd=' '.join(sim))
 
     def mavlink(self):
         m = mavutil.mavlink_connection(f'udpout:127.0.0.1:{self.relay}', source_system=254, source_component=191)
         for _ in range(60):
+            self.stop_if_asked()
             if self.procs['simhost'].poll() is not None:
                 raise RuntimeError('simhost stopped: ' + (self.out / 'simhost.log').read_text()[-400:])
             m.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_GCS, mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0)
@@ -341,7 +402,8 @@ class Run:
         env = dict(os.environ)
         if self.a.mode == 'sitl':
             env.update(SIM2HITL_SIMCLOCK=str(self.simclock), SIM2HITL_PILOTSYNC=str(self.pilot_sync))
-        self.procs['pilot'] = subprocess.Popen(cmd, env=env, stdout=open(self.out / 'pilot.log', 'w'), stderr=subprocess.STDOUT)
+        self.procs['pilot'] = subprocess.Popen(cmd, env=env, stdout=open(self.out / 'pilot.log', 'w'), stderr=subprocess.STDOUT,
+                                               start_new_session=True, preexec_fn=end_with_runner)
         self.event('pilot started', cmd=' '.join(cmd))
 
     def sim_seconds(self):
@@ -361,6 +423,7 @@ class Run:
         status = self.out / 'pilot' / 'status.json'
         timeout = limit
         while time.monotonic() < end:
+            self.stop_if_asked()
             if self.a.mode == 'sitl' and (self.sim_seconds() or 0) > limit:
                 break
             rc = self.procs['pilot'].poll()
@@ -483,15 +546,19 @@ class Run:
                    'versions': {'repo': keep_changes(self.repo, self.out, 'repo'),
                                 'toolkit': keep_changes(TOOLKIT, self.out, 'toolkit')}}
         m = None
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):   # noted, never an end without the recover
+            if signal.getsignal(s) is not signal.SIG_IGN:   # nohup, a background job: stays ignored
+                signal.signal(s, self.on_signal)
         try:
             summary['vehicle_kept'] = self.keep_vehicle()
             summary['fc'] = self.prepare_sitl() if self.a.mode == 'sitl' else self.prepare_hitl()
+            self.stop_if_asked()
             self.start_simhost()
             m = self.mavlink()
             self.start_pilot()
             summary['pilot_exit'] = self.wait_pilot(m)
             summary['force_disarm'] = self.force_disarm(m)   # while simhost runs: PX4 logs it, lockstep keeps going
-        except Exception as e:  # noqa: BLE001  (every failure ends in the summary)
+        except BaseException as e:  # noqa: BLE001  (every failure ends in the summary; the closing steps are owed)
             summary['error'] = f'{type(e).__name__}: {e}'
             self.event('error', error=summary['error'])
             if m is not None:
@@ -499,8 +566,11 @@ class Run:
                     self.force_disarm(m)
                 except Exception:  # noqa: BLE001
                     pass
-        finally:
+        try:
             self.stop()
+        except Exception as e:  # noqa: BLE001  (the recover is owed all the same)
+            summary['error_after'] = f'{type(e).__name__}: {e}'
+            self.event('error', error=summary['error_after'])
         ulog = None
         try:
             if self.a.mode == 'hitl':
@@ -527,6 +597,8 @@ class Run:
         found = [x.split('simhost-summary: ', 1)[1] for x in lines if x.startswith('simhost-summary: ')]
         summary['simhost'] = json.loads(found[-1]) if found else None
         summary['simhost_problems'] = simhost_problems(summary['simhost'], self.a.mode)
+        summary['interrupted'] = self.interrupted
+        summary['versions']['simhost_sha256'] = self.simhost_sha256
         summary['verdict'] = verdict(summary)
         (self.out / 'summary.json').write_text(json.dumps(summary, indent=1, default=str) + '\n')
         self.event('done', verdict=summary['verdict'], out=str(self.out))
@@ -559,6 +631,9 @@ def main():
         a.instance = 0   # HITL: only the relay port numbering uses it
     if not SIMHOST.is_file():
         sys.exit(f'{SIMHOST} missing: build simhost first (docs/architecture.md)')
+    problem = build_simhost()
+    if problem:
+        sys.exit(f'{SIMHOST} could not be brought up to date with its sources: {problem}')
     sys.exit(Run(a).go())
 
 
