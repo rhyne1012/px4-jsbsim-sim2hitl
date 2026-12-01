@@ -41,6 +41,44 @@ class Stub(F.FC):
         return {'uid': 7, 'armed': False}
 
 
+class SlowAnswer(F.FC):
+    """An FC that sends heartbeats and answers AUTOPILOT_VERSION only to the `answers_at`-th request."""
+
+    def __init__(self, answers_at):
+        super().__init__('/dev/null')
+        self.target, self.asked, self.answers_at = (1, 1), 0, answers_at
+        self.heartbeat_at, self.armed = F.time.monotonic(), False
+        self.m = self
+        self.mav = self
+
+    def command_long_send(self, *_):
+        self.asked += 1
+
+    def wait(self, match, timeout, any_source=False):
+        return object() if self.asked >= self.answers_at else None
+
+
+class Identity(unittest.TestCase):
+    """The first answer after the port was opened for the first time since the FC booted came after more than 6 s (three
+    requests): a flash that had succeeded was reported as failed (2026-12-01)."""
+
+    def setUp(self):
+        self._version_of, F.version_of = F.version_of, lambda msg: {'uid': 7}
+
+    def tearDown(self):
+        F.version_of = self._version_of
+
+    def test_a_slow_answer_is_waited_for(self):
+        for n in (1, 4, 10):
+            self.assertEqual(SlowAnswer(n).identity(), {'uid': 7, 'armed': False})
+
+    def test_no_answer_ends(self):
+        slow = SlowAnswer(11)
+        with self.assertRaises(F.FCError):
+            slow.identity()
+        self.assertEqual(slow.asked, 10)
+
+
 class Reboot(unittest.TestCase):
     def setUp(self):
         self._sleep, F.time.sleep = F.time.sleep, lambda s: None

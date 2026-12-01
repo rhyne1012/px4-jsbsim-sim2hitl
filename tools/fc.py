@@ -46,8 +46,9 @@ PARAM_SET_TRIES = 3
 PARAM_SET_WAIT_S = 2.0
 PARAM_SAVE_WAIT_S = 3.0         # after the last write, before a reboot: PX4 autosaves >= 300 ms later, at most every 2 s
 RECONNECT_S = 45.0              # a reboot: the USB port back and a heartbeat
-REBOOT_ANSWER_TRIES = 10        # then AUTOPILOT_VERSION, asked up to this often (2 s each): once, right after a HITL
-                                # flight, a rebooted Cube Orange+ sent heartbeats but did not answer it for 6 s
+ANSWER_TRIES = 10               # AUTOPILOT_VERSION, asked up to this often (2 s each): a Cube Orange+ sent heartbeats but
+                                # did not answer it for 6 s, once rebooted right after a HITL flight, and twice when its
+                                # port was opened for the first time since it booted (plugged in; after a flash)
 FTP_WAIT_S = 1.5                # one FTP request: the reply within this long, or the same request again
 FTP_TRIES = 3
 FTP_SESSION_TRIES = 3           # PX4 has one FTP session for every client of a link: busy -> start the step again
@@ -226,7 +227,7 @@ class FC:
             self.log.append(dict({'time_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'what': what}, **details))
 
     # -- identity and commands -----------------------------------------------------------------------------------------
-    def identity(self, tries=3):
+    def identity(self, tries=ANSWER_TRIES):
         """A fresh AUTOPILOT_VERSION (version_of) and the armed state of the last heartbeat."""
         for _ in range(tries):
             self.m.mav.command_long_send(*self.target, mav.MAV_CMD_REQUEST_MESSAGE, 0,
@@ -311,7 +312,7 @@ class FC:
         time.sleep(3.0)
         self.connect(RECONNECT_S)
         self.record('reconnected')
-        now = self.identity(tries=REBOOT_ANSWER_TRIES)
+        now = self.identity()
         if now['uid'] != uid:
             raise FCError(f'after the reboot another board answers (uid {now["uid"]}, was {uid})')
         if now['armed'] is not False:
