@@ -1,5 +1,6 @@
 #include "avionics.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 #include "geomag.hpp"
@@ -18,17 +19,38 @@ void ned_to_body(const double v[3], double roll, double pitch, double yaw, doubl
 }
 }  // namespace
 
+void ImuWindow::add(const Vehicle &v) {
+  double rate[3], force[3];
+  v.imu(rate, force);
+  for (int i = 0; i < 3; ++i) {
+    rate_[i] += rate[i];
+    force_[i] += force[i];
+  }
+  ++n_;
+  contact_ = contact_ || v.ground_contact();
+}
+
+Truth ImuWindow::sample(Truth t) {
+  for (int i = 0; contact_ && i < 3; ++i) {
+    t.rate_inertial_rad_s[i] = rate_[i] / n_;
+    t.specific_force_m_s2[i] = force_[i] / n_;
+  }
+  *this = {};
+  return t;
+}
+
 Avionics::Avionics(const AvionicsProfile &profile) : p_(profile), rng_(profile.seed) {}
 
 mavlink_hil_sensor_t Avionics::sensor(const Truth &t, uint64_t time_us) {
   mavlink_hil_sensor_t s{};
   s.time_usec = time_us;
-  s.xacc = static_cast<float>(t.specific_force_m_s2[0] + noise(p_.accel_noise_m_s2));
-  s.yacc = static_cast<float>(t.specific_force_m_s2[1] + noise(p_.accel_noise_m_s2));
-  s.zacc = static_cast<float>(t.specific_force_m_s2[2] + noise(p_.accel_noise_m_s2));
-  s.xgyro = static_cast<float>(t.rate_inertial_rad_s[0] + noise(p_.gyro_noise_rad_s));
-  s.ygyro = static_cast<float>(t.rate_inertial_rad_s[1] + noise(p_.gyro_noise_rad_s));
-  s.zgyro = static_cast<float>(t.rate_inertial_rad_s[2] + noise(p_.gyro_noise_rad_s));
+  const auto within = [](double x, double range) { return static_cast<float>(std::clamp(x, -range, range)); };
+  s.xacc = within(t.specific_force_m_s2[0] + noise(p_.accel_noise_m_s2), p_.accel_range_m_s2);
+  s.yacc = within(t.specific_force_m_s2[1] + noise(p_.accel_noise_m_s2), p_.accel_range_m_s2);
+  s.zacc = within(t.specific_force_m_s2[2] + noise(p_.accel_noise_m_s2), p_.accel_range_m_s2);
+  s.xgyro = within(t.rate_inertial_rad_s[0] + noise(p_.gyro_noise_rad_s), p_.gyro_range_rad_s);
+  s.ygyro = within(t.rate_inertial_rad_s[1] + noise(p_.gyro_noise_rad_s), p_.gyro_range_rad_s);
+  s.zgyro = within(t.rate_inertial_rad_s[2] + noise(p_.gyro_noise_rad_s), p_.gyro_range_rad_s);
   const MagField f = mag_field(t.lat_deg, t.lon_deg);
   const double inc = f.inclination_deg * DEG, dec = f.declination_deg * DEG;
   const double b_ned[3] = {f.strength_gauss * std::cos(inc) * std::cos(dec), f.strength_gauss * std::cos(inc) * std::sin(dec),

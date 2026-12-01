@@ -240,6 +240,7 @@ int main(int argc, char **argv) {
     AvionicsProfile profile;
     profile.seed = o.seed;
     Avionics avionics(profile);
+    ImuWindow imu;
 
     std::cerr << "simhost: vehicle " << o.vehicle << ", physics " << o.physics_dt * 1e3 << " ms x " << substeps
               << ", HIL " << o.hil_dt * 1e3 << " ms" << (o.lockstep ? ", lockstep" : ", real time") << ", " << o.sets.size()
@@ -398,6 +399,7 @@ int main(int argc, char **argv) {
           tg.node->setDoubleValue(v);
         }
         if (!vehicle.step(1)) throw std::runtime_error("JSBSim stopped");
+        imu.add(vehicle);
       }
       t_us += static_cast<uint64_t>(std::lround(o.hil_dt * 1e6));
       ++steps;
@@ -405,7 +407,7 @@ int main(int argc, char **argv) {
       const Truth t = vehicle.truth();
 
       mavlink_message_t out;
-      const mavlink_hil_sensor_t s = avionics.sensor(t, t_us);
+      const mavlink_hil_sensor_t s = avionics.sensor(imu.sample(t), t_us);
       mavlink_msg_hil_sensor_encode(1, 51, &out, &s);
       link.send(out);
       if (steps % gps_every == 0) {

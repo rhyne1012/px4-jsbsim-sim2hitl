@@ -37,6 +37,10 @@ class Vehicle {
   void start(double lat_deg, double lon_deg, double agl_m, double heading_deg);
   bool step(int substeps);
   Truth truth() const;
+  // The truth's rate_inertial_rad_s and specific_force_m_s2 only, for reading every internal step.
+  void imu(double rate_inertial_rad_s[3], double specific_force_m_s2[3]) const;
+  // True while any contact point (wheel or structure) pushes on the vehicle.
+  bool ground_contact() const;
 
   double get(const std::string &property) const;
   bool has(const std::string &property) const;
