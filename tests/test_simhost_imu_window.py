@@ -11,8 +11,10 @@ reads one frame in four sees the same half of it every time.
   - Moving: from the recorded state at 2 s, the gyro and the accelerometer alone are integrated through a takeoff roll, a
     pull-up and a roll to 6 s (an inertial navigation without aiding). The end is the recorded attitude to 0.15 deg and
     the recorded velocity to 0.05 m/s: a window that keeps old frames, has the wrong length or mixes axes is not.
-  - In the air: F450 starts to tumble at 200 m. Every gyro reading is the recorded rate of the same instant (to 0.02 rad/s,
-    the noise is 0.003): the mean would be 1.5 ms old, up to 0.1 rad/s here.
+  - In the air: F450 stands on the ground, takes off and tumbles, in roll and in pitch. Every gyro reading is the recorded
+    rate of the same instant (to 0.02 rad/s, the noise is 0.003): the mean would be 1.5 ms old, 0.2 rad/s and more here.
+    The ground comes first on purpose: a mean that stays on after the first contact is a version that was dropped (a vehicle
+    repository's unstable aircraft oscillated with it), and a start in the air would not see it.
   - Range: Testbird dropped 3 m (more than 16 g at the touchdown) and F450 in a tumble (more than 2000 deg/s):
     the readings stop at the limit with the right sign, and fit the 16 bits of PX4's simulated IMU. Without the limit a
     vehicle repository's aircraft (a 14 cm drop, 27 g) started with PX4's estimate upside down in 18 of 40 SITL starts.
@@ -154,21 +156,31 @@ def main():
     print(f'dropped 3 m: z acceleration {min(z) / 9.80665:.3f} to {max(z) / 9.80665:.3f} g, {sum(x < -15.9 * 9.80665 for x in z)} samples at the limit')
     assert sum(x < -15.9 * 9.80665 for x in z) >= 2, 'the touchdown does not reach the limit: no check'
     assert max(z) < 5.0, 'a reading beyond the range has the wrong sign'
-    flips, rows = fly(exe, str(vehicles / 'F450'), str(scratch / 'tumble.csv'), 200.0, 2.0,
-                   lambda t: [0.0, 1.0, 1.0, 0.0] + [0.0] * 12, MOTORS)
-    truth = {round(r['t_s'], 3): (r['p_rad_s'], r['q_rad_s'], r['r_rad_s']) for r in rows if abs(r['p_rad_s']) < 30.0}
-    late = max(abs(g - w) for s in flips if round(s[0], 3) in truth for g, w in zip(s[4:], truth[round(s[0], 3)]))
-    fast = max(abs(b[4] - a[4]) / 0.004 for a, b in zip(flips, flips[1:]))
-    print(f'F450 in the air: gyro against the rate of the same instant {late:.4f} rad/s, roll acceleration up to {fast:.0f} rad/s2 '
-          f'({len(truth)} instants)')
-    assert len(truth) > 5 and fast > 60, 'the tumble is too slow: no check'
-    assert late < 0.02, 'the gyro of a vehicle in the air is not the last frame'
-    p = [s[4] for s in flips]
-    print(f'F450 tumbling: roll rate {math.degrees(min(p)):.1f} to {math.degrees(max(p)):.1f} deg/s')
-    assert max(p) > math.radians(1998), 'the tumble does not reach the limit: no check'
-    assert min(p[len(p) // 2:]) > math.radians(1998), 'a reading beyond the range has the wrong sign'
+    flips = []
+    for axis, name, tumble in ((0, 'roll', [0.0, 1.0, 1.0, 0.0]), (1, 'pitch', [1.0, 0.0, 1.0, 0.0])):
+        def motors(t, tumble=tumble):
+            return (tumble if t >= 2.0 else [0.8] * 4 if t >= 1.0 else [0.0] * 4) + [0.0] * 12
+
+        run, rows = fly(exe, str(vehicles / 'F450'), str(scratch / f'tumble_{name}.csv'), 0.151, 3.0, motors, MOTORS)
+        assert rows[40]['on_ground'] > 0.5, 'it does not start from the ground: no check'
+        at = {round(r['t_s'], 3): [r['p_rad_s'], r['q_rad_s'], r['r_rad_s']] for r in rows
+              if r['t_s'] > 1.9 and max(abs(r[k]) for k in ('p_rad_s', 'q_rad_s', 'r_rad_s')) < 30.0}
+        assert all(r['agl_m'] > 1.0 for r in rows if r['t_s'] > 1.9), 'not in the air'
+        late = max(abs(g - w) for s in run if round(s[0], 3) in at for g, w in zip(s[4:], at[round(s[0], 3)]))
+        fast = max(abs(b[4 + axis] - a[4 + axis]) / 0.004 for a, b in zip(run, run[1:]) if abs(b[4 + axis]) < 30.0)
+        print(f'F450 in the air after the ground, {name}: gyro against the rate of the same instant {late:.4f} rad/s, acceleration '
+              f'up to {fast:.0f} rad/s2 ({len(at)} instants)')
+        assert len(at) > 5 and fast > 60, 'the tumble is too slow: no check'
+        assert late < 0.02, 'the gyro of a vehicle in the air is not the last frame'
+        rate = [abs(s[4 + axis]) for s in run]
+        print(f'F450 tumbling, {name}: up to {math.degrees(max(rate)):.1f} deg/s')
+        assert max(rate) > math.radians(1998), 'the tumble does not reach the limit: no check'
+        sign = [s[4 + axis] for s in run if abs(s[4 + axis]) > math.radians(1500)]
+        assert all(x > 0 for x in sign) or all(x < 0 for x in sign), 'a reading beyond the range has the wrong sign'
+        flips += run
     for t, *values in sensors + flips:
         for i, x in enumerate(values):
+            assert abs(x) < (15.995 * 9.80665 if i < 3 else math.radians(1999.5)), f't {t}: {x} is beyond the range'
             assert -32768 <= int(x / (ACC_LSB if i < 3 else GYRO_LSB)) <= 32767, f't {t}: {x} does not fit PX4\'s simulated IMU'
     print('PASS')
 
