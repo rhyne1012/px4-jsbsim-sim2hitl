@@ -7,12 +7,15 @@ SITL FC instance it did not start. No PX4, simhost or flight controller is used.
 import argparse
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLKIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLKIT / 'tools'))
@@ -98,34 +101,162 @@ class Verdict(unittest.TestCase):
 
 
 class Stopped(unittest.TestCase):
-    """A signal from outside in mid-flight: the FC is still disarmed and recovered, and the run says what happened."""
-    def stopped_by(self, number):
+    """However a flight ends, the FC is still disarmed and recovered: a signal, a report nobody can read, a failing step."""
+    def fly(self, in_the_air, mode='hitl', after=lambda run: None, pilot=None):
+        """A HITL run without hardware: in_the_air(run) happens once the pilot flies. (what go() returned or raised, the
+        closing steps that ran, the summary or None)"""
         before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        stdout = sys.stdout
         try:
             with tempfile.TemporaryDirectory() as d:
                 root = Path(d)
-                run = fly.Run(args(make_repo(root, ''), root / 'run', mode='hitl'))
+                run = fly.Run(args(make_repo(root, ''), root / 'run', mode=mode))
                 done = []
                 run.keep_vehicle = lambda: {}
                 run.prepare_hitl = lambda: {'identity': {}}
                 run.start_simhost = lambda: None
                 run.mavlink = lambda: object()
-                run.start_pilot = lambda: os.kill(os.getpid(), number)   # in the air
+                run.start_pilot = lambda: in_the_air(run)
+                if pilot is not None:
+                    run.wait_pilot = lambda m: pilot
                 run.force_disarm = lambda m: done.append('force disarm')
                 run.recover_and_log = lambda: (done.append('recover'), None)
-                code = run.go()
-                return code, done, json.loads((root / 'run' / 'summary.json').read_text())
+                after(run)
+                try:
+                    out = run.go()
+                except OSError as e:
+                    out = e
+                summary = root / 'run' / 'summary.json'
+                return out, done, json.loads(summary.read_text()) if summary.is_file() else None
         finally:
+            sys.stdout = stdout
             for s, handler in before.items():
                 signal.signal(s, handler)
 
-    def test_recover_after_a_signal(self):
+    CLOSING = ['force disarm', 'recover']
+
+    def test_a_signal(self):
         for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            code, done, summary = self.stopped_by(number)
-            self.assertEqual((code, done), (1, ['force disarm', 'recover']), number)
-            self.assertEqual(summary['interrupted'], number.name)
-            self.assertEqual(summary['verdict'], 'FAIL')
+            code, done, summary = self.fly(lambda run: os.kill(os.getpid(), number))
+            self.assertEqual((code, done), (1, self.CLOSING), number)
+            self.assertEqual((summary['interrupted'], summary['verdict']), (number.name, 'FAIL'))
             self.assertIn(number.name, summary['error'])
+
+    def test_a_signal_with_nobody_reading_stdout(self):   # a closed terminal or pipe
+        def gone(run):
+            r, w = os.pipe()
+            os.close(r)
+            sys.stdout = os.fdopen(w, 'w')
+            os.kill(os.getpid(), signal.SIGHUP)
+        code, done, summary = self.fly(gone)
+        self.assertEqual((code, done), (1, self.CLOSING))
+        self.assertEqual((summary['interrupted'], summary['verdict']), ('SIGHUP', 'FAIL'))
+
+    def test_a_run_folder_that_cannot_be_written(self):   # a full disk
+        def full(run):
+            run.out = run.out / 'missing'
+            raise RuntimeError('in the air')
+        _, done, _ = self.fly(full)
+        self.assertEqual(done, self.CLOSING)
+
+    def test_stopping_simhost_fails(self):
+        def after(run):
+            def stop():
+                raise OSError('cannot stop')
+            run.stop = stop
+        _, done, summary = self.fly(lambda run: None, after=after, pilot=0)
+        self.assertEqual(done, self.CLOSING)
+        self.assertIn('cannot stop', summary['error_after'])
+
+    def test_a_signal_after_the_pilot_ended_is_no_pass(self):
+        def after(run):
+            run.check = lambda ulog: {'verdict': 'PASS', 'checker_exit': 0}
+            (run.out / 'pilot').mkdir()
+            (run.out / 'pilot' / 'status.json').write_text('{"after_state": "complete"}')
+            (run.out / 'simhost.log').write_text('simhost-summary: {"late_steps": 0, "max_actuator_gap_ms": 10.0}\n')
+        _, _, summary = self.fly(lambda run: None, after=after, pilot=0)
+        self.assertEqual(summary['verdict'], 'PASS')   # the same flight without the signal
+        _, done, summary = self.fly(lambda run: os.kill(os.getpid(), signal.SIGTERM), after=after, pilot=0)
+        self.assertEqual((done, summary['interrupted'], summary['verdict']), (self.CLOSING, 'SIGTERM', 'FAIL'))
+
+    def test_a_signal_to_the_group_does_not_reach_the_tools(self):   # Ctrl-C while the deploy writes
+        code = """
+import os, signal, sys, time
+from pathlib import Path
+sys.path[:0] = sys.argv[1:3]
+import fly, test_fly_runner as t
+root = Path(sys.argv[3])
+run = fly.Run(t.args(t.make_repo(root, ''), root / 'run', mode='hitl'))
+signal.signal(signal.SIGINT, run.on_signal)
+tool = "import os, time; open(os.environ['MARK'], 'w').close(); time.sleep(1); print('finished')"
+r = run.sh([sys.executable, '-c', tool], check=False)
+print('rc', r.returncode, r.stdout.strip(), run.interrupted)
+"""
+        with tempfile.TemporaryDirectory() as d:
+            mark = Path(d) / 'mark'
+            p = subprocess.Popen([sys.executable, '-B', '-c', code, str(TOOLKIT / 'tools'), str(TOOLKIT / 'tests'), d],
+                                 stdout=subprocess.PIPE, text=True, start_new_session=True, env=dict(os.environ, MARK=str(mark)))
+            wait_until(mark.exists)
+            os.killpg(p.pid, signal.SIGINT)
+            self.assertEqual(p.communicate(timeout=20)[0].splitlines()[-1], 'rc 0 finished SIGINT')
+
+    def test_simhost_and_the_pilot_end_with_a_killed_runner(self):
+        code = """
+import subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+import fly
+p = subprocess.Popen(['sleep', '60'], start_new_session=True, preexec_fn=fly.end_with_runner)
+print(p.pid, flush=True)
+time.sleep(60)
+"""
+        p = subprocess.Popen([sys.executable, '-B', '-c', code, str(TOOLKIT / 'tools')], stdout=subprocess.PIPE, text=True)
+        child = int(p.stdout.readline())
+        p.kill()
+        p.wait()
+        p.stdout.close()
+        wait_until(lambda: not running(child))
+        self.assertFalse(running(child))
+
+
+def running(pid):
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+    except OSError:
+        return False
+
+
+def wait_until(condition, seconds=10):
+    end = time.monotonic() + seconds
+    while not condition() and time.monotonic() < end:
+        time.sleep(0.02)
+
+
+@unittest.skipUnless(shutil.which('cmake'), 'cmake is not installed')
+class SimhostBuild(unittest.TestCase):
+    """What flies is what is checked out: simhost is built when its sources changed, and only then."""
+    def test_build(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, build = Path(d) / 'src', Path(d) / 'build'
+            src.mkdir()
+            lists = src / 'CMakeLists.txt'
+            lists.write_text('cmake_minimum_required(VERSION 3.16)\nproject(t NONE)\n'
+                             'add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/simhost COMMAND ${CMAKE_COMMAND} -E copy '
+                             '${CMAKE_SOURCE_DIR}/main.cpp ${CMAKE_BINARY_DIR}/simhost DEPENDS ${CMAKE_SOURCE_DIR}/main.cpp)\n'
+                             'add_custom_target(all_of_it ALL DEPENDS ${CMAKE_BINARY_DIR}/simhost)\n')
+            (src / 'main.cpp').write_text('old')
+            subprocess.run(['cmake', '-S', str(src), '-B', str(build)], check=True, capture_output=True)
+            simhost = build / 'simhost'
+            with mock.patch.object(fly, 'SIMHOST', simhost):
+                self.assertIsNone(fly.build_simhost())
+                time.sleep(0.05)
+                (src / 'main.cpp').write_text('new')
+                self.assertIsNone(fly.build_simhost())
+                self.assertEqual(simhost.read_text(), 'new')
+                lists.write_text(lists.read_text() + '# a comment\n')    # nothing to compile: never a refusal
+                (src / 'main.cpp.orig').write_text('an editor backup')
+                self.assertIsNone(fly.build_simhost())
+                (src / 'main.cpp').unlink()
+                self.assertTrue(fly.build_simhost())                      # cannot be built: a reason, so no flight
 
 
 class SitlInstance(unittest.TestCase):
