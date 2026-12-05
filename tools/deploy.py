@@ -79,6 +79,11 @@ def sha(data):
     return hashlib.sha256(data).hexdigest() if data is not None else None
 
 
+def bootloader_ports():
+    """The serial devices whose USB name says a PX4 bootloader (CubePilot "-BL", 3D Robotics "PX4_BL_FMU")."""
+    return sorted(p for p in Path('/dev/serial/by-id').glob('*') if re.search(r'bootloader|[-_]BL[-_]', p.name, re.I))
+
+
 class Deploy:
     def __init__(self, a):
         self.a = a
@@ -222,8 +227,14 @@ class Deploy:
             if ok:
                 break
             time.sleep(2)
-            if attempt == 1 and any(re.search(r'bootloader|-BL', p.name, re.I) for p in Path('/dev/serial/by-id').glob('*')):
-                continue   # the first try sometimes stops in the bootloader; the board waits there
+            waiting = bootloader_ports()
+            if attempt == 1 and waiting:
+                # The first try sometimes stops in the bootloader; the board waits there. Some boards come back in
+                # their bootloader on another device than the flight stack's (Pixhawk 1, fmu-v3: ttyACM0, then its
+                # bootloader on ttyACM1 while the uploader still holds ttyACM0), and PX4's uploader waits only on the
+                # port it was given: the second try goes to the bootloader's own device.
+                port = os.path.realpath(waiting[0])
+                continue
             break
         if not attempts[-1]['uploaded']:
             raise RuntimeError(f'flash failed: {attempts}; nothing retried further, the FC may need hands on it')
