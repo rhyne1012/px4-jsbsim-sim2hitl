@@ -42,6 +42,9 @@ PARAM_BATCH = 20                # PARAM_REQUEST_READ in flight at once
 PARAM_ROUNDS = 5                # rounds of asking again for what did not answer
 PARAM_QUIET_S = 0.5             # a batch (or the list stream) is over after this long without a PARAM_VALUE
 PARAM_NO_PROGRESS_S = 15.0      # no PARAM_VALUE at all this long after the list request: give up
+PARAM_READ_TRIES = 3            # full reads when PX4's set of used parameters changed under one
+PARAM_READ_SETTLE_S = 3.0       # wait before reading again
+SET_CHANGED = ('count changed', 'index conflict', 'name index conflict', 'index out of range')
 PARAM_SET_TRIES = 3
 PARAM_SET_WAIT_S = 2.0
 PARAM_SAVE_WAIT_S = 3.0         # after the last write, before a reboot: PX4 autosaves >= 300 ms later, at most every 2 s
@@ -387,6 +390,24 @@ class FC:
                       f'answers {answers[-3:]})')
 
     def read_all(self, firmware_names=()):
+        """Every parameter (_read_all_once), read again, up to PARAM_READ_TRIES times, while PX4's set of used
+        parameters changes during a read: right after a reboot, a module that starts late marks parameters used, the
+        count grows and the indices after them shift, so an index can be missed (2026-12-05, a Cube Orange+ rebooted
+        with SYS_HITL 0 by a deploy's proof: the count went 1286 -> 1287 during the read, index 1286 was missed, the
+        proof failed). `reads` counts the reads; `earlier_reads` keeps what the ones before the last found."""
+        earlier = []
+        for attempt in range(1, PARAM_READ_TRIES + 1):
+            rb = self._read_all_once(firmware_names)
+            changed = [p for p in rb['consistency'] if p['problem'] in SET_CHANGED]
+            if rb['complete'] or not changed or attempt == PARAM_READ_TRIES:
+                rb['reads'], rb['earlier_reads'] = attempt, earlier
+                return rb
+            earlier.append({'created_utc': rb['created_utc'], 'param_count_used': rb['param_count_used'],
+                            'missing_indices': rb['missing_indices'][:20], 'set_changed': changed[:10],
+                            'seconds': rb['seconds']})
+            self.drain(PARAM_READ_SETTLE_S)   # the late PARAM_VALUE of this read go, the module finishes starting
+
+    def _read_all_once(self, firmware_names=()):
         """Every parameter: the list, then the missing indices, then every name of firmware_names that did not come.
         Returns the readback (the format tools/recipe.py Recipe.check takes)."""
         started = time.monotonic()
