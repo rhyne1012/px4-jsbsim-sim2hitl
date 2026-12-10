@@ -584,6 +584,16 @@ def udp_free(port):
             return False
 
 
+def udp_bound(port):
+    """Whether a socket on this computer is bound to UDP `port`, read from /proc/net/udp: a bind of our own to find out
+    (udp_free) could take the port from PX4 in the moment PX4 binds it."""
+    try:
+        rows = Path('/proc/net/udp').read_text().splitlines()[1:]
+    except OSError:
+        return False
+    return any(int(row.split()[1].rsplit(':', 1)[1], 16) == port for row in rows)
+
+
 def cmd_start(a):
     recipe = Recipe(a.recipe, a.repo)
     build = load_build(recipe)
@@ -641,9 +651,12 @@ def cmd_start(a):
         if pid or proc.poll() is not None:
             break
         time.sleep(0.1)
-    time.sleep(1.0)
-    if not px4_pid(work):
-        raise SystemExit(f'PX4 did not stay up: see {work / "px4.log"} and {work / "supervisor.log"}')
+    # PX4 is up when it waits for the simulator: its simulator port is bound once its parameters and dataman are, and it
+    # stays there until simhost connects. (A fixed second here cost every SITL flight a second.)
+    wait_for(lambda: not px4_pid(work) or udp_bound(ports(n)['sim_px4']), 10)
+    if not px4_pid(work) or not udp_bound(ports(n)['sim_px4']):
+        raise SystemExit(f'PX4 did not stay up or did not wait for the simulator: see {work / "px4.log"} and '
+                         f'{work / "supervisor.log"}')
     out = {'status': 'STARTED', 'instance': n, 'folder': str(work), 'recipe': str(recipe.dir), 'fresh': a.fresh,
            'supervisor_pid': proc.pid, 'px4_pid': pid, 'ports': ports(n), 'simhost_args': simhost_args(n),
            'left_out': [x['name'] for x in info['left_out']]}

@@ -23,6 +23,8 @@
 // does not step past the pilot's time while the pilot has written within the last second of wall time.
 // --record-property P (repeatable): the properties after the fixed columns of --record (default: the elevator,
 // aileron, rudder and throttle positions, thrust and rpm of a conventional JSBSim aircraft, those it has).
+// HITL (--serial) asks for real-time scheduling (SCHED_FIFO, priority up to 10, as RLIMIT_RTPRIO allows); the summary's
+// realtime_priority says what it got (0: none, the loop runs as a normal process). Lockstep has no deadline and stays normal.
 #include <algorithm>
 #include <csignal>
 #include <chrono>
@@ -42,7 +44,9 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -97,6 +101,18 @@ class SharedClock {
   int fd_ = -1;
   volatile uint64_t *w_ = nullptr;
 };
+
+// SCHED_FIFO for the real-time loop, at priority 10 or the lower one RLIMIT_RTPRIO allows: below the kernel's interrupt
+// threads (50), which carry the serial link. The priority it got, or 0 (not allowed: a normal process).
+int request_realtime() {
+  int priority = 10;
+  rlimit r{};
+  if (::getrlimit(RLIMIT_RTPRIO, &r) == 0 && r.rlim_cur != RLIM_INFINITY && r.rlim_cur > 0)
+    priority = std::min(priority, static_cast<int>(r.rlim_cur));
+  sched_param sp{};
+  sp.sched_priority = priority;
+  return ::sched_setscheduler(0, SCHED_FIFO, &sp) == 0 ? priority : 0;
+}
 
 std::pair<int, int> port_pair(const std::string &v) {
   const size_t k = v.find(':');
@@ -246,6 +262,11 @@ int main(int argc, char **argv) {
               << ", HIL " << o.hil_dt * 1e3 << " ms" << (o.lockstep ? ", lockstep" : ", real time") << ", " << o.sets.size()
               << " settings, " << events.size() << " events, servo chain on " << n_servo << " channels (frame "
               << servo_ticks.frame << ", phase " << servo_ticks.phase << ", delay " << servo_ticks.delay << " steps)\n";
+    const int realtime_priority = o.serial.empty() ? 0 : request_realtime();
+    if (!o.serial.empty())
+      std::cerr << "simhost: " << (realtime_priority ? "real-time priority SCHED_FIFO " + std::to_string(realtime_priority)
+                                                     : std::string("no real-time priority (not allowed: RLIMIT_RTPRIO)"))
+                << '\n';
     Link link = o.sitl_port > 0 ? Link::tcp_server(o.sitl_port, 120.0)
                 : o.sitl_udp.first > 0 ? Link::udp(o.sitl_udp.first, o.sitl_udp.second) : Link::serial(o.serial, o.baud);
     std::cerr << "simhost: simulator link " << link.description() << '\n';
@@ -377,7 +398,9 @@ int main(int argc, char **argv) {
         };
         if (pilot_holds()) {
           ++pilot_waits;
-          while (!g_stop && pilot_holds()) service(0.0005, nullptr);
+          // a short poll: the pilot answers within about 0.2 ms, and a 0.5 ms poll made each wait 0.9 ms on average,
+          // a third of a SITL flight's wall time
+          while (!g_stop && pilot_holds()) service(0.00005, nullptr);
         }
       }
       while (next_event < events.size() && events[next_event].t <= static_cast<double>(t_us) * 1e-6 + 1e-9) {
@@ -468,7 +491,8 @@ int main(int argc, char **argv) {
               << (first_timeout_s < 0 ? std::string("null") : std::to_string(first_timeout_s))
               << ", \"lockstep_waits_ended_by_stop\": " << waits_interrupted << ", \"late_steps\": " << late_steps
               << ", \"max_lateness_ms\": " << max_late_ms << ", \"pilot_waits\": " << pilot_waits
-              << ", \"actuator_messages\": " << actuator_messages << ", \"max_actuator_gap_ms\": "
+              << ", \"actuator_messages\": " << actuator_messages << ", \"realtime_priority\": " << realtime_priority
+              << ", \"max_actuator_gap_ms\": "
               << (o.lockstep ? std::string("null") : std::to_string(max_gap_ms)) << "}\n";
     return 0;
   } catch (const std::exception &e) {

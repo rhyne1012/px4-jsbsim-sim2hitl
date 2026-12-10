@@ -24,6 +24,9 @@ import struct
 import time
 
 WALL_BOUND = 4.0
+# The wall-time slice of sleep(): how late the pilot may see the simulated time reach its wake-up. In lockstep the
+# simulation waits for the pilot at every frame, so this delay is paid at every frame (it was 0.2 ms).
+SLICE = 0.00005
 
 
 class Clock:
@@ -60,7 +63,7 @@ class Clock:
         end, wall_end = self.monotonic() + seconds, time.monotonic() + WALL_BOUND * seconds + 5
         self.allow(end)
         while self.monotonic() < end and time.monotonic() < wall_end:
-            time.sleep(0.0002)
+            time.sleep(SLICE)
 
 
 def from_env(sync=True):
