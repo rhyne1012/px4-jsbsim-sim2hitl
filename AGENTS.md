@@ -71,7 +71,7 @@ After that every change goes through the automation (`tools/fly.py`), without re
   3. The person's own decisions: acceptance criteria, when to merge.
 - **A standing grant.** A person may grant an agent broad autonomy for a repository (recorded in that repository's decisions). Then the asking rhythm above is relaxed: no question at every stage end or first action of a kind. The hard lines hold all the same: a person confirms propellers off and ESCs unpowered before each HITL session; evidence stays honest (section "Before you conclude"); pushing, merging a public main branch, releasing and anything else that cannot be undone or reaches outside the machine wait for the person's explicit word.
 - **Tool-level permissions are made permanent the first time**: give the person the permanent way at once (one paste when possible), a temporary one only to bridge until the permanent one applies. Never change your own permission settings.
-- Real-time scheduling for HITL: after the permanent setting, check what the process actually gets (`ulimit -r`, `/proc/<PID>/limits`). Without it HITL runs with less timing margin; stop other heavy work before a timing-sensitive test.
+- Real-time scheduling for HITL: simhost asks for `SCHED_FIFO` (priority up to 10, as `RLIMIT_RTPRIO` allows) and its summary says what it got (`realtime_priority`, 0: none). After the permanent setting, check what the process actually gets (`ulimit -r`, `/proc/<PID>/limits`). Without it HITL runs with less timing margin (on a pty with 84 busy processes: 4.0 ms against 0.8 ms largest lateness); stop other heavy work before a timing-sensitive test.
 
 ## 3. Safety (not negotiable)
 

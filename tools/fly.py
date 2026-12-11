@@ -43,8 +43,9 @@ simhost is built before the flight when its sources changed (cmake decides; noth
 
 PASS needs a check result written by this run with verdict PASS and the check's exit 0, the pilot's exit 0 and the
 script's after_state complete. simhost's own summary (simulated time, lockstep waits that timed out and when the first
-one did, late steps, the longest gap in the FC's actuator outputs while armed) is in summary.json "simhost". Everything lands in --out
-(default ~/.cache/px4-jsbsim-sim2hitl/v2/runs/<UTC>_<sitl|hitl>_<repo>_<recipe>/): events.json, summary.json, simhost.csv,
+one did, late steps, the real-time priority it got, the longest gap in the FC's actuator outputs while armed) is in
+summary.json "simhost". Everything lands in --out (default
+~/.cache/px4-jsbsim-sim2hitl/v2/runs/<UTC>_<sitl|hitl>_<repo>_<recipe>/): events.json, summary.json, simhost.csv,
 the pilot's folder, the FC log and the check.
 """
 import argparse
@@ -77,6 +78,9 @@ SIMHOST = TOOLKIT / 'build' / 'simhost' / 'simhost'
 # HITL: the longest time without actuator outputs while armed (PX4 sends them at 200 Hz). A longer gap means the physics
 # flew on frozen outputs. Only a lost stream, not a quality limit: proposed, a person sets it.
 ACTUATOR_GAP_LIMIT_MS = 500.0
+# How often the flight loop looks at the pilot, simhost and the clock (wall time; in lockstep at 25x real time 0.5 s of
+# simulated time). It used to wake for every message of the relay, some 3000 a second in lockstep.
+TICK_S = 0.02
 
 
 def ports(mode, instance):
@@ -162,6 +166,17 @@ def build_simhost():
 
 
 LIBC = ctypes.CDLL(None)
+
+
+def discard(m):
+    """Drop, unread, what the relay has sent the runner: the flight loop reads none of it, and parsing every message cost
+    the runner about as much CPU as simhost. A datagram holds whole messages, so nothing half-read is left behind."""
+    while True:
+        try:
+            if not m.port.recv(65536):
+                return
+        except OSError:   # nothing left (BlockingIOError), or the relay has gone away
+            return
 
 
 def end_with_runner():
@@ -445,7 +460,8 @@ class Run:
             if time.monotonic() - last > 1.0:
                 m.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_GCS, mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0)
                 last = time.monotonic()
-            m.recv_match(blocking=True, timeout=0.2)
+            discard(m)
+            time.sleep(TICK_S)
         self.event('flight timed out', seconds=timeout, clock='wall' if self.a.mode == 'hitl' else 'simulated',
                    simulated_s=self.sim_seconds() if self.a.mode == 'sitl' else None)
         (self.out / 'pilot').mkdir(exist_ok=True)
@@ -457,6 +473,7 @@ class Run:
             return None
 
     def force_disarm(self, m):
+        discard(m)   # only an answer to this command counts: what came before it is dropped
         for _ in range(5):
             m.mav.command_long_send(m.target_system, m.target_component, mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
                                     0, FORCE_DISARM, 0, 0, 0, 0, 0)
