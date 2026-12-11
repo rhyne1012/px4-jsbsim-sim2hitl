@@ -179,6 +179,16 @@ def discard(m):
             return
 
 
+def answers_runner(m, ack):
+    """A COMMAND_ACK the FC sent to this runner. The relay passes every peer's traffic to every peer, so an answer to the
+    pilot's or a ground station's command reaches the runner too. It must come from the FC, and when it names its
+    receiver (MAVLink 2's target fields, which PX4 fills with the command's sender) that must be the runner."""
+    if (ack.get_srcSystem(), ack.get_srcComponent()) != (m.target_system, m.target_component):
+        return False
+    target = (getattr(ack, 'target_system', 0), getattr(ack, 'target_component', 0))
+    return target == (0, 0) or target == (m.source_system, m.source_component)
+
+
 def end_with_runner():
     """In simhost and the pilot before they start: SIGTERM when the runner is gone (prctl PR_SET_PDEATHSIG, Linux). In
     sessions of their own they would outlive a killed runner and fly on with nobody watching."""
@@ -477,10 +487,14 @@ class Run:
         for _ in range(5):
             m.mav.command_long_send(m.target_system, m.target_component, mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
                                     0, FORCE_DISARM, 0, 0, 0, 0, 0)
-            ack = m.recv_match(type='COMMAND_ACK', blocking=True, timeout=2)
-            if ack is not None and ack.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
-                self.event('force disarm', result=ack.result)
-                return ack.result
+            end = time.monotonic() + 2
+            while (left := end - time.monotonic()) > 0:
+                ack = m.recv_match(type='COMMAND_ACK', blocking=True, timeout=left)
+                if ack is None:
+                    break
+                if ack.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM and answers_runner(m, ack):
+                    self.event('force disarm', result=ack.result)
+                    return ack.result
         self.event('force disarm', result=None)
         return None
 
