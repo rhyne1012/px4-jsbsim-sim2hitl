@@ -23,8 +23,16 @@
 // does not step past the pilot's time while the pilot has written within the last second of wall time.
 // --record-property P (repeatable): the properties after the fixed columns of --record (default: the elevator,
 // aileron, rudder and throttle positions, thrust and rpm of a conventional JSBSim aircraft, those it has).
-// HITL (--serial) asks for real-time scheduling (SCHED_FIFO, priority up to 10, as RLIMIT_RTPRIO allows); the summary's
-// realtime_priority says what it got (0: none, the loop runs as a normal process). Lockstep has no deadline and stays normal.
+// HITL (--serial) asks for real-time scheduling (Linux: SCHED_FIFO, priority up to 10, as RLIMIT_RTPRIO allows; macOS: the
+// Mach time-constraint policy, reported as 1; platform.hpp); the summary's realtime_priority says what it got (0: none,
+// the loop runs as a normal process). Lockstep has no deadline and stays normal.
+// --lateness-log FILE (real time): every step's lateness in ms, one per line, written at the end (the summary keeps only
+// the count of late steps and the largest); and FILE.steps.csv: for every step, ms after its slot (the wall time it was
+// due) at its points: woken (the loop starts), physics done, HIL_SENSOR write returned, HIL_GPS write returned (when
+// due), --record row done, the lateness sample (after the progress line); and the loop thread's CPU time for the step.
+// Kept in memory and written at the end, so the measurement adds no I/O to the loop.
+// --stop-if-armed: stop (as on SIGTERM) as soon as the FC's HIL_ACTUATOR_CONTROLS says armed, for a timing run on a
+// flight controller that must stay disarmed.
 #include <algorithm>
 #include <csignal>
 #include <chrono>
@@ -44,9 +52,7 @@
 #include <vector>
 
 #include <fcntl.h>
-#include <sched.h>
 #include <sys/mman.h>
-#include <sys/resource.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -54,6 +60,7 @@
 
 #include "avionics.hpp"
 #include "link.hpp"
+#include "platform.hpp"
 #include "servo_chain.h"
 #include "vehicle.hpp"
 
@@ -102,18 +109,6 @@ class SharedClock {
   volatile uint64_t *w_ = nullptr;
 };
 
-// SCHED_FIFO for the real-time loop, at priority 10 or the lower one RLIMIT_RTPRIO allows: below the kernel's interrupt
-// threads (50), which carry the serial link. The priority it got, or 0 (not allowed: a normal process).
-int request_realtime() {
-  int priority = 10;
-  rlimit r{};
-  if (::getrlimit(RLIMIT_RTPRIO, &r) == 0 && r.rlim_cur != RLIM_INFINITY && r.rlim_cur > 0)
-    priority = std::min(priority, static_cast<int>(r.rlim_cur));
-  sched_param sp{};
-  sp.sched_priority = priority;
-  return ::sched_setscheduler(0, SCHED_FIFO, &sp) == 0 ? priority : 0;
-}
-
 std::pair<int, int> port_pair(const std::string &v) {
   const size_t k = v.find(':');
   if (k == std::string::npos) throw std::invalid_argument(v);
@@ -121,14 +116,14 @@ std::pair<int, int> port_pair(const std::string &v) {
 }
 
 struct Options {
-  std::string vehicle, serial, record, extra, simclock, pilot_sync;
+  std::string vehicle, serial, record, extra, simclock, pilot_sync, lateness_log;
   std::pair<int, int> sitl_udp{0, 0}, mavlink_udp{0, 0};
   std::vector<std::string> record_props;
   std::vector<int> servo_channels;
   double servo_period = 0.0, servo_phase = 0.0, servo_delay = 0.0;
   std::vector<Event> events;
   int sitl_port = 0, baud = 2000000, relay_port = 0;
-  bool lockstep = false;
+  bool lockstep = false, stop_if_armed = false;
   double lat = 22.9100, lon = 120.3110, agl = 0.19, heading = 0.0, duration = 0.0, physics_dt = 0.001, hil_dt = 0.004;
   unsigned seed = 1;
   std::map<std::string, std::vector<Mapping>> actuators;
@@ -141,7 +136,8 @@ struct Options {
                "               | --serial DEV [--baud B])\n"
                "               [--actuator CH:PROP:GAIN[:OFFSET]]... [--servo-channel CH]... [--set PROP=VALUE]...\n"
                "               [--at T:PROP=VALUE]... [--lat D --lon D --agl M --heading D]\n"
-               "               [--duration S] [--record FILE.csv [--record-property P]...] [--seed N] [--relay-port N]\n",
+               "               [--duration S] [--record FILE.csv [--record-property P]...] [--seed N] [--relay-port N]\n"
+               "               [--lateness-log FILE] [--stop-if-armed]\n",
                why);
   std::exit(2);
 }
@@ -171,6 +167,8 @@ Options parse(int argc, char **argv) {
     else if (a == "--heading") o.heading = std::stod(next());
     else if (a == "--duration") o.duration = std::stod(next());
     else if (a == "--record") o.record = next();
+    else if (a == "--lateness-log") o.lateness_log = next();
+    else if (a == "--stop-if-armed") o.stop_if_armed = true;
     else if (a == "--seed") o.seed = static_cast<unsigned>(std::stoul(next()));
     else if (a == "--actuator") {
       const std::string v = next();
@@ -262,11 +260,8 @@ int main(int argc, char **argv) {
               << ", HIL " << o.hil_dt * 1e3 << " ms" << (o.lockstep ? ", lockstep" : ", real time") << ", " << o.sets.size()
               << " settings, " << events.size() << " events, servo chain on " << n_servo << " channels (frame "
               << servo_ticks.frame << ", phase " << servo_ticks.phase << ", delay " << servo_ticks.delay << " steps)\n";
-    const int realtime_priority = o.serial.empty() ? 0 : request_realtime();
-    if (!o.serial.empty())
-      std::cerr << "simhost: " << (realtime_priority ? "real-time priority SCHED_FIFO " + std::to_string(realtime_priority)
-                                                     : std::string("no real-time priority (not allowed: RLIMIT_RTPRIO)"))
-                << '\n';
+    const int realtime_priority = o.serial.empty() ? 0 : platform::request_realtime(o.hil_dt);
+    if (!o.serial.empty()) std::cerr << "simhost: " << platform::realtime_description(realtime_priority) << '\n';
     Link link = o.sitl_port > 0 ? Link::tcp_server(o.sitl_port, 120.0)
                 : o.sitl_udp.first > 0 ? Link::udp(o.sitl_udp.first, o.sitl_udp.second) : Link::serial(o.serial, o.baud);
     std::cerr << "simhost: simulator link " << link.description() << '\n';
@@ -319,6 +314,26 @@ int main(int argc, char **argv) {
     long steps = 0, waits_timed_out = 0, waits_interrupted = 0, late_steps = 0;
     double first_timeout_s = -1.0;   // simulated time of the first lockstep wait that timed out
     double max_late_ms = 0.0;
+    std::vector<float> lateness;   // --lateness-log
+    struct StepTiming {
+      long step;
+      float woken, physics, sensor, gps, record, end, cpu;   // ms
+    };
+    std::vector<StepTiming> step_timing;   // --lateness-log: FILE.steps.csv
+    const bool timing = !o.lateness_log.empty();
+    if (timing) {
+      const size_t n = static_cast<size_t>(o.duration > 0 ? o.duration / o.hil_dt + 16 : 1 << 20);
+      lateness.reserve(n);
+      step_timing.reserve(n);
+    }
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point t_woken{}, t_physics{}, t_sensor{}, t_gps{}, t_record{};
+    const auto thread_cpu_ns = []() {
+      timespec c{};
+      ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c);
+      return static_cast<int64_t>(c.tv_sec) * 1000000000 + c.tv_nsec;
+    };
+    int64_t cpu_woken = 0;
     // Real time: the longest time without actuator outputs while armed (the physics then flies on the last ones). Not in
     // lockstep: there the wait for each answer covers it, and wall time between answers means nothing.
     double max_gap_ms = 0.0;
@@ -344,6 +359,10 @@ int main(int argc, char **argv) {
       ++actuator_messages;
       std::memcpy(controls, a.controls, sizeof controls);
       armed = (a.mode & MAV_MODE_FLAG_SAFETY_ARMED) != 0;
+      if (armed && o.stop_if_armed && !g_stop) {
+        g_stop = 1;
+        std::cerr << "simhost: the FC says armed at t " << static_cast<double>(t_us) * 1e-6 << " s: stopping (--stop-if-armed)\n";
+      }
       answered = true;
       last_answer_us = a.time_usec;
     };
@@ -366,7 +385,7 @@ int main(int argc, char **argv) {
         if (mav) { i_mav = n; p[n++] = {mav->fd(), POLLIN, 0}; }
         if (relay) { i_relay = n; p[n++] = {relay->fd(), POLLIN, 0}; }
         timespec ts{static_cast<time_t>(left / 1000000), static_cast<long>(left % 1000000) * 1000};
-        const int r = ::ppoll(p, static_cast<nfds_t>(n), &ts, nullptr);
+        const int r = platform::poll_until(p, static_cast<nfds_t>(n), &ts);
         if (r < 0) {
           if (errno == EINTR) continue;
           throw std::runtime_error("poll failed");
@@ -384,6 +403,10 @@ int main(int argc, char **argv) {
     };
 
     while (!g_stop) {
+      if (timing) {
+        t_woken = Clock::now();
+        cpu_woken = thread_cpu_ns();
+      }
       // lockstep with a pilot: step while the simulated time has not passed the time it allows, so it ends at most one
       // step past it (the pilot wakes once the time reaches its wake-up, which is rarely on the step grid and may round
       // above it: stopping at or before it would leave both waiting), and only while the pilot keeps writing
@@ -424,6 +447,7 @@ int main(int argc, char **argv) {
         if (!vehicle.step(1)) throw std::runtime_error("JSBSim stopped");
         imu.add(vehicle);
       }
+      if (timing) t_physics = Clock::now();
       t_us += static_cast<uint64_t>(std::lround(o.hil_dt * 1e6));
       ++steps;
       if (simclock) simclock->write(t_us * 1000);
@@ -433,11 +457,13 @@ int main(int argc, char **argv) {
       const mavlink_hil_sensor_t s = avionics.sensor(imu.sample(t), t_us);
       mavlink_msg_hil_sensor_encode(1, 51, &out, &s);
       link.send(out);
+      if (timing) t_sensor = Clock::now();
       if (steps % gps_every == 0) {
         const mavlink_hil_gps_t g = avionics.gps(t, t_us);
         mavlink_msg_hil_gps_encode(1, 51, &out, &g);
         link.send(out);
       }
+      if (timing) t_gps = Clock::now();
 
       if (rec.is_open() && steps % 5 == 0) {
         constexpr double D = 180.0 / M_PI;
@@ -450,6 +476,7 @@ int main(int argc, char **argv) {
         for (const Column &c : columns) rec << ',' << vehicle.get(c.property) * c.scale;
         rec << '\n';
       }
+      if (timing) t_record = Clock::now();
       if (steps % static_cast<long>(std::lround(5.0 / o.hil_dt)) == 0)
         std::cerr << "simhost: t " << t.time_s << " s, agl " << t.alt_agl_m << " m, airspeed " << t.airspeed_m_s
                   << " m/s, armed " << armed << ", waits timed out " << waits_timed_out << ", late steps " << late_steps
@@ -474,12 +501,32 @@ int main(int argc, char **argv) {
           const double late_ms = std::chrono::duration<double, std::milli>(now - wall_next).count();
           if (late_ms > max_late_ms) max_late_ms = late_ms;
           if (late_ms > o.hil_dt * 1e3) ++late_steps;
+          if (timing) {
+            lateness.push_back(static_cast<float>(late_ms));
+            const auto ms = [&](Clock::time_point x) {
+              return static_cast<float>(std::chrono::duration<double, std::milli>(x - wall_next).count());
+            };
+            step_timing.push_back({steps, ms(t_woken), ms(t_physics), ms(t_sensor), ms(t_gps), ms(t_record),
+                                   static_cast<float>(late_ms), static_cast<float>((thread_cpu_ns() - cpu_woken) * 1e-6)});
+          }
         }
         wall_next += std::chrono::microseconds(static_cast<long>(std::lround(o.hil_dt * 1e6)));
         const double left = std::chrono::duration<double>(wall_next - std::chrono::steady_clock::now()).count();
         service(left > 0 ? left : 0.0, nullptr);
       }
       if (o.duration > 0 && t.time_s >= o.duration) break;
+    }
+    if (!o.lateness_log.empty()) {
+      std::ofstream lf(o.lateness_log);
+      lf << std::setprecision(6);
+      for (float v : lateness) lf << v << '\n';
+      if (!lf) throw std::runtime_error("cannot write " + o.lateness_log);
+      std::ofstream sf(o.lateness_log + ".steps.csv");
+      sf << "step,woken_ms,physics_ms,sensor_write_ms,gps_write_ms,record_ms,end_ms,cpu_ms\n" << std::setprecision(6);
+      for (const StepTiming &x : step_timing)
+        sf << x.step << ',' << x.woken << ',' << x.physics << ',' << x.sensor << ',' << x.gps << ',' << x.record << ',' << x.end
+           << ',' << x.cpu << '\n';
+      if (!sf) throw std::runtime_error("cannot write " + o.lateness_log + ".steps.csv");
     }
     std::cerr << "simhost: stopped at " << steps * o.hil_dt << " s simulated, " << waits_timed_out
               << " lockstep waits timed out, " << late_steps << " late steps (max lateness " << max_late_ms << " ms), "
