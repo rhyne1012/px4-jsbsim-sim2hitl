@@ -1,4 +1,5 @@
 #include "link.hpp"
+#include "platform.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -17,19 +18,6 @@
 namespace simhost {
 namespace {
 std::runtime_error sys_error(const std::string &what) { return std::runtime_error(what + ": " + std::strerror(errno)); }
-
-speed_t baud_constant(int baud) {
-  switch (baud) {
-    case 57600: return B57600;
-    case 115200: return B115200;
-    case 230400: return B230400;
-    case 460800: return B460800;
-    case 921600: return B921600;
-    case 1500000: return B1500000;
-    case 2000000: return B2000000;
-    default: throw std::runtime_error("unsupported baud rate " + std::to_string(baud));
-  }
-}
 }  // namespace
 
 Link Link::tcp_server(int port, double accept_timeout_s) {
@@ -69,8 +57,8 @@ Link Link::serial(const std::string &device, int baud) {
     throw sys_error("tcgetattr " + device);
   }
   ::cfmakeraw(&tio);
-  ::cfsetispeed(&tio, baud_constant(baud));
-  ::cfsetospeed(&tio, baud_constant(baud));
+  ::cfsetispeed(&tio, platform::baud_constant(baud));
+  ::cfsetospeed(&tio, platform::baud_constant(baud));
   tio.c_cflag |= CLOCAL | CREAD;
   tio.c_cc[VMIN] = 0;
   tio.c_cc[VTIME] = 0;
@@ -78,11 +66,15 @@ Link Link::serial(const std::string &device, int baud) {
     ::close(fd);
     throw sys_error("tcsetattr " + device);
   }
+  if (platform::set_speed(fd, baud) < 0) {
+    ::close(fd);
+    throw sys_error("set speed " + device);
+  }
   return Link(fd, "serial:" + device);
 }
 
 Link Link::udp(int local_port, int remote_port) {
-  const int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  const int s = platform::make_socket(AF_INET, SOCK_DGRAM, true, false);
   if (s < 0) throw sys_error("socket");
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -164,7 +156,7 @@ void Link::serve(double timeout_s, int extra_fd, const std::function<void(const 
     if (left <= 0) return;
     pollfd p[2] = {{fd_, POLLIN, 0}, {extra_fd, POLLIN, 0}};
     timespec ts{static_cast<time_t>(left / 1000000), static_cast<long>(left % 1000000) * 1000};
-    const int r = ::ppoll(p, extra_fd >= 0 ? 2 : 1, &ts, nullptr);
+    const int r = platform::poll_until(p, extra_fd >= 0 ? 2 : 1, &ts);
     if (r < 0) {
       if (errno == EINTR) continue;
       throw sys_error("poll " + description_);
@@ -222,7 +214,7 @@ void Link::send_raw(const uint8_t *data, size_t n) {
 static_assert(sizeof(sockaddr_in) <= 16, "peer address storage");
 
 Relay::Relay(int port) {
-  fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+  fd_ = platform::make_socket(AF_INET, SOCK_DGRAM, false, true);
   if (fd_ < 0) throw sys_error("relay socket");
   sockaddr_in addr{};
   addr.sin_family = AF_INET;

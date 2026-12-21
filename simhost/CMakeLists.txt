@@ -27,7 +27,7 @@ add_custom_command(
   COMMENT "mavgen: MAVLink C headers from ${MAVLINK_DIR}")
 add_custom_target(mavlink_headers DEPENDS "${MAVLINK_OUT}/common/mavlink.h")
 
-add_executable(simhost src/main.cpp src/vehicle.cpp src/avionics.cpp src/geomag.cpp src/link.cpp)
+add_executable(simhost src/main.cpp src/vehicle.cpp src/avionics.cpp src/geomag.cpp src/link.cpp src/platform.cpp)
 add_dependencies(simhost mavlink_headers)
 target_include_directories(simhost PRIVATE src ../avionics "${MAVLINK_OUT}" "${PX4_ROOT}/src/lib/world_magnetic_model")
 target_include_directories(simhost SYSTEM PRIVATE "${JSBSIM_ROOT}/include/JSBSim")
