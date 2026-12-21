@@ -59,6 +59,14 @@ std::string realtime_description(int got) {
              : std::string("no real-time priority (Mach time-constraint policy not set)");
 }
 
+int normal_priority() {
+  thread_standard_policy_data_t standard{};
+  return ::thread_policy_set(::pthread_mach_thread_np(::pthread_self()), THREAD_STANDARD_POLICY,
+                             reinterpret_cast<thread_policy_t>(&standard), THREAD_STANDARD_POLICY_COUNT) == KERN_SUCCESS
+             ? 0
+             : -1;
+}
+
 int poll_until(pollfd *fds, nfds_t n, const timespec *timeout) {
   fd_set readable;
   FD_ZERO(&readable);
@@ -137,6 +145,12 @@ int request_realtime(double) {
 std::string realtime_description(int got) {
   return got ? "real-time priority SCHED_FIFO " + std::to_string(got)
              : std::string("no real-time priority (not allowed: RLIMIT_RTPRIO)");
+}
+
+int normal_priority() {
+  sched_param sp{};
+  sp.sched_priority = 0;
+  return ::sched_setscheduler(0, SCHED_OTHER, &sp);
 }
 
 int poll_until(pollfd *fds, nfds_t n, const timespec *timeout) { return ::ppoll(fds, n, timeout, nullptr); }

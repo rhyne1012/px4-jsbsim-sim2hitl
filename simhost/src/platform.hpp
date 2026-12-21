@@ -20,6 +20,10 @@ namespace simhost::platform {
 int request_realtime(double period_s);
 // What request_realtime's answer means, for the log.
 std::string realtime_description(int got);
+// Normal (time-sharing) scheduling for the calling thread, for a helper thread started by the loop (a new thread
+// inherits the loop's scheduling on Linux). 0, or -1.
+//   Linux: SCHED_OTHER (leaving a real-time policy is always allowed). macOS: THREAD_STANDARD_POLICY.
+int normal_priority();
 
 // Wait until a descriptor is ready or the timeout passes (nullptr: no timeout), as ppoll without a signal mask. The
 // timeout keeps sub-millisecond resolution (Linux: nanoseconds; macOS: microseconds, through select). On macOS a

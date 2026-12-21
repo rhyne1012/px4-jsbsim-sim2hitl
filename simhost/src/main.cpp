@@ -23,17 +23,22 @@
 // does not step past the pilot's time while the pilot has written within the last second of wall time.
 // --record-property P (repeatable): the properties after the fixed columns of --record (default: the elevator,
 // aileron, rudder and throttle positions, thrust and rpm of a conventional JSBSim aircraft, those it has).
+// --record rows are written by a thread of their own at normal priority: the loop copies a row's values into a
+// preallocated ring and goes on (RecordWriter below), so a slow file write cannot make a step late. The file is the
+// same as when the loop wrote it; a row that finds the ring full is dropped and counted (record_rows_dropped).
 // HITL (--serial) asks for real-time scheduling (Linux: SCHED_FIFO, priority up to 10, as RLIMIT_RTPRIO allows; macOS: the
 // Mach time-constraint policy, reported as 1; platform.hpp); the summary's realtime_priority says what it got (0: none,
 // the loop runs as a normal process). Lockstep has no deadline and stays normal.
 // --lateness-log FILE (real time): every step's lateness in ms, one per line, written at the end (the summary keeps only
 // the count of late steps and the largest); and FILE.steps.csv: for every step, ms after its slot (the wall time it was
 // due) at its points: woken (the loop starts), physics done, HIL_SENSOR write returned, HIL_GPS write returned (when
-// due), --record row done, the lateness sample (after the progress line); and the loop thread's CPU time for the step.
+// due), --record row handed to its writer, the lateness sample (after the progress line); and the loop thread's CPU
+// time for the step.
 // Kept in memory and written at the end, so the measurement adds no I/O to the loop.
 // --stop-if-armed: stop (as on SIGTERM) as soon as the FC's HIL_ACTUATOR_CONTROLS says armed, for a timing run on a
 // flight controller that must stay disarmed.
 #include <algorithm>
+#include <atomic>
 #include <csignal>
 #include <chrono>
 #include <cmath>
@@ -52,6 +57,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <poll.h>
 #include <unistd.h>
@@ -107,6 +113,97 @@ class SharedClock {
  private:
   int fd_ = -1;
   volatile uint64_t *w_ = nullptr;
+};
+
+// One --record row: the values the loop had at the step; the writer formats them.
+struct RecordRow {
+  simhost::Truth t;
+  bool armed;
+  float controls[16];
+};
+
+// --record rows out of the real-time loop. One producer (the loop), one consumer (the writer thread), a ring of
+// preallocated slots and two atomic counters: the loop's side has no allocation, no lock, no system call. The writer
+// wakes every 20 ms, formats the rows in order into the one stream (so its state, such as the precision, carries
+// from row to row as before) and lets the stream write. A row that finds the ring full is dropped and counted; the
+// loop never waits. finish() (also the destructor, on the way out of an exception) writes the rows left and flushes.
+class RecordWriter {
+ public:
+  using Format = std::function<void(std::ostream &, const RecordRow &, const double *columns)>;
+  static constexpr uint64_t kSlots = 4096;   // 82 s of rows at 50 Hz
+
+  RecordWriter(std::ostream &out, size_t n_columns, Format format)
+      : out_(out), n_columns_(n_columns), rows_(kSlots), columns_(kSlots * n_columns), format_(std::move(format)) {
+    // the slots are written once here (value-initialised), so the loop does not fault their pages in. SIGINT and
+    // SIGTERM stay with the loop's thread, where they end its waits: the writer starts with them blocked.
+    sigset_t block, old;
+    sigemptyset(&block);
+    sigaddset(&block, SIGINT);
+    sigaddset(&block, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &block, &old);
+    try {
+      thread_ = std::thread([this] { run(); });
+    } catch (...) {
+      pthread_sigmask(SIG_SETMASK, &old, nullptr);
+      throw;
+    }
+    pthread_sigmask(SIG_SETMASK, &old, nullptr);
+  }
+  ~RecordWriter() { finish(); }
+  RecordWriter(const RecordWriter &) = delete;
+  RecordWriter &operator=(const RecordWriter &) = delete;
+
+  // The loop: the next free slot and its column values to fill, then commit(); nullptr when the ring is full (the row
+  // is counted as dropped).
+  RecordRow *claim(double **columns) {
+    const uint64_t head = head_.load(std::memory_order_relaxed);
+    if (head - tail_.load(std::memory_order_acquire) >= kSlots) {
+      ++dropped_;
+      return nullptr;
+    }
+    *columns = columns_.data() + (head % kSlots) * n_columns_;
+    return &rows_[head % kSlots];
+  }
+  void commit() { head_.store(head_.load(std::memory_order_relaxed) + 1, std::memory_order_release); }
+
+  // The rows left written, the stream flushed, the thread ended. The counts below are final after it.
+  void finish() {
+    if (!thread_.joinable()) return;
+    stop_.store(true, std::memory_order_release);
+    thread_.join();
+  }
+  uint64_t written() const { return tail_.load(std::memory_order_acquire); }
+  uint64_t dropped() const { return dropped_; }
+  bool normal_priority() const { return normal_; }
+
+ private:
+  void run() {
+    // the thread inherits the loop's real-time scheduling when the loop has it: leave it
+    normal_ = simhost::platform::normal_priority() == 0;
+    for (;;) {
+      const bool last = stop_.load(std::memory_order_acquire);   // before the head: a stopped loop's rows are all in
+      const uint64_t head = head_.load(std::memory_order_acquire);
+      for (uint64_t k = tail_.load(std::memory_order_relaxed); k != head; ++k) {
+        format_(out_, rows_[k % kSlots], columns_.data() + (k % kSlots) * n_columns_);
+        tail_.store(k + 1, std::memory_order_release);
+      }
+      if (last) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    out_.flush();
+  }
+
+  std::ostream &out_;
+  const size_t n_columns_;
+  std::vector<RecordRow> rows_;
+  std::vector<double> columns_;
+  Format format_;
+  alignas(64) std::atomic<uint64_t> head_{0};   // rows committed by the loop
+  alignas(64) std::atomic<uint64_t> tail_{0};   // rows formatted by the writer
+  std::atomic<bool> stop_{false};
+  uint64_t dropped_ = 0;   // the loop's
+  bool normal_ = false;    // the writer's, read after the join
+  std::thread thread_;     // last: everything above exists when it starts
 };
 
 std::pair<int, int> port_pair(const std::string &v) {
@@ -283,6 +380,7 @@ int main(int argc, char **argv) {
     struct Column {
       std::string name, property;
       double scale;
+      SGPropertyNode *node = nullptr;   // resolved once: a lookup by name parses the path (and allocates) each time
     };
     std::vector<Column> columns;
     if (o.record_props.empty()) {
@@ -298,7 +396,9 @@ int main(int argc, char **argv) {
         columns.push_back({p, p, 1.0});
       }
     }
+    for (Column &c : columns) c.node = vehicle.node(c.property);
     std::ofstream rec;
+    std::unique_ptr<RecordWriter> recorder;   // after rec: ends (writes the rows left) before rec closes
     if (!o.record.empty()) {
       rec.open(o.record);
       rec << "t_s,lat_deg,lon_deg,alt_msl_m,agl_m,roll_deg,pitch_deg,yaw_deg,p_rad_s,q_rad_s,r_rad_s,airspeed_m_s,alpha_deg,"
@@ -306,6 +406,20 @@ int main(int argc, char **argv) {
       for (int c = 0; c < 16; ++c) rec << ",ctrl" << c;
       for (const Column &c : columns) rec << ',' << c.name;
       rec << '\n';
+      const size_t n_columns = columns.size();
+      const auto format = [n_columns](std::ostream &out, const RecordRow &r, const double *col) {
+        constexpr double D = 180.0 / M_PI;
+        const Truth &t = r.t;
+        out << t.time_s << ',' << std::setprecision(10) << t.lat_deg << ',' << t.lon_deg << std::setprecision(6) << ','
+            << t.alt_msl_m << ',' << t.alt_agl_m << ',' << t.roll_rad * D << ',' << t.pitch_rad * D << ',' << t.yaw_rad * D
+            << ',' << t.rate_inertial_rad_s[0] << ',' << t.rate_inertial_rad_s[1] << ',' << t.rate_inertial_rad_s[2] << ','
+            << t.airspeed_m_s << ',' << t.alpha_rad * D << ',' << t.beta_rad * D << ',' << t.v_ned_m_s[0] << ','
+            << t.v_ned_m_s[1] << ',' << t.v_ned_m_s[2] << ',' << t.on_ground << ',' << r.armed;
+        for (float c : r.controls) out << ',' << c;
+        for (size_t i = 0; i < n_columns; ++i) out << ',' << col[i];
+        out << '\n';
+      };
+      recorder = std::make_unique<RecordWriter>(rec, n_columns, format);
     }
 
     float controls[16] = {};
@@ -465,16 +579,15 @@ int main(int argc, char **argv) {
       }
       if (timing) t_gps = Clock::now();
 
-      if (rec.is_open() && steps % 5 == 0) {
-        constexpr double D = 180.0 / M_PI;
-        rec << t.time_s << ',' << std::setprecision(10) << t.lat_deg << ',' << t.lon_deg << std::setprecision(6) << ','
-            << t.alt_msl_m << ',' << t.alt_agl_m << ',' << t.roll_rad * D << ',' << t.pitch_rad * D << ',' << t.yaw_rad * D
-            << ',' << t.rate_inertial_rad_s[0] << ',' << t.rate_inertial_rad_s[1] << ',' << t.rate_inertial_rad_s[2] << ','
-            << t.airspeed_m_s << ',' << t.alpha_rad * D << ',' << t.beta_rad * D << ',' << t.v_ned_m_s[0] << ','
-            << t.v_ned_m_s[1] << ',' << t.v_ned_m_s[2] << ',' << t.on_ground << ',' << armed;
-        for (float c : controls) rec << ',' << c;
-        for (const Column &c : columns) rec << ',' << vehicle.get(c.property) * c.scale;
-        rec << '\n';
+      if (recorder && steps % 5 == 0) {
+        double *col = nullptr;
+        if (RecordRow *r = recorder->claim(&col)) {
+          r->t = t;
+          r->armed = armed;
+          std::memcpy(r->controls, controls, sizeof controls);
+          for (size_t i = 0; i < columns.size(); ++i) col[i] = columns[i].node->getDoubleValue() * columns[i].scale;
+          recorder->commit();
+        }
       }
       if (timing) t_record = Clock::now();
       if (steps % static_cast<long>(std::lround(5.0 / o.hil_dt)) == 0)
@@ -516,6 +629,13 @@ int main(int argc, char **argv) {
       }
       if (o.duration > 0 && t.time_s >= o.duration) break;
     }
+    if (recorder) {
+      recorder->finish();
+      std::cerr << "simhost: record " << o.record << ": " << recorder->written() << " rows, " << recorder->dropped()
+                << " dropped" << (recorder->dropped() ? " (the ring was full: the writer fell behind)\n" : "\n");
+      if (!recorder->normal_priority()) std::cerr << "simhost: the record writer could not leave real-time scheduling\n";
+      if (!rec) std::cerr << "simhost: cannot write the record " << o.record << ": it is incomplete\n";
+    }
     if (!o.lateness_log.empty()) {
       std::ofstream lf(o.lateness_log);
       lf << std::setprecision(6);
@@ -540,7 +660,8 @@ int main(int argc, char **argv) {
               << ", \"max_lateness_ms\": " << max_late_ms << ", \"pilot_waits\": " << pilot_waits
               << ", \"actuator_messages\": " << actuator_messages << ", \"realtime_priority\": " << realtime_priority
               << ", \"max_actuator_gap_ms\": "
-              << (o.lockstep ? std::string("null") : std::to_string(max_gap_ms)) << "}\n";
+              << (o.lockstep ? std::string("null") : std::to_string(max_gap_ms)) << ", \"record_rows_dropped\": "
+              << (recorder ? std::to_string(recorder->dropped()) : std::string("null")) << "}\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << "simhost: " << e.what() << '\n';
