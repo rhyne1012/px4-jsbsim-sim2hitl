@@ -655,8 +655,11 @@ def cmd_start(a):
     # stays there until simhost connects. (A fixed second here cost every SITL flight a second.)
     wait_for(lambda: not px4_pid(work) or udp_bound(ports(n)['sim_px4']), 10)
     if not px4_pid(work) or not udp_bound(ports(n)['sim_px4']):
-        raise SystemExit(f'PX4 did not stay up or did not wait for the simulator: see {work / "px4.log"} and '
-                         f'{work / "supervisor.log"}')
+        # the supervisor started above would go on (re)starting PX4 and hold the instance: the next start would be
+        # refused as "running". It is stopped; its logs stay.
+        stop_instance(n, work)
+        raise SystemExit(f'PX4 did not stay up or did not wait for the simulator (the instance is stopped again): see '
+                         f'{work / "px4.log"} and {work / "supervisor.log"}')
     out = {'status': 'STARTED', 'instance': n, 'folder': str(work), 'recipe': str(recipe.dir), 'fresh': a.fresh,
            'supervisor_pid': proc.pid, 'px4_pid': pid, 'ports': ports(n), 'simhost_args': simhost_args(n),
            'left_out': [x['name'] for x in info['left_out']]}
@@ -727,8 +730,8 @@ def wait_for(condition, seconds):
     return condition()
 
 
-def cmd_stop(a):
-    n, work = a.instance, instance_dir(a.instance)
+def stop_instance(n, work):
+    """The supervisor asked to stop (the file stop; SIGKILL after 25 s), then any PX4 left. (was running, killed pids)."""
     sup = supervisor_pid(work, n)
     killed = []
     if sup:
@@ -740,8 +743,14 @@ def cmd_stop(a):
     if left:
         os.kill(left, signal.SIGKILL)
         killed.append(left)
+    return bool(sup), killed
+
+
+def cmd_stop(a):
+    n, work = a.instance, instance_dir(a.instance)
+    was_running, killed = stop_instance(n, work)
     stopped = not supervisor_pid(work, n) and not px4_pid(work)
-    print(json.dumps({'status': 'STOPPED' if stopped else 'STILL RUNNING', 'instance': n, 'was_running': bool(sup),
+    print(json.dumps({'status': 'STOPPED' if stopped else 'STILL RUNNING', 'instance': n, 'was_running': was_running,
                       **({'killed': killed} if killed else {})}))
 
 

@@ -27,7 +27,8 @@ pilot's [pilot] numbers). Steps:
      and this runner.
   3. The pilot (tools/pilot.py takeoff) with the command script. When the script reports complete or failed in the
      pilot's status.json, the pilot is told to stop; while simhost still runs, a force disarm (PX4 logs the disarm; a
-     lockstep PX4 without sensor data would stand still); then simhost stops.
+     lockstep PX4 without sensor data would stand still); SITL: simhost runs on until PX4's logger has closed the log
+     (it has not grown for 1 s while simulated time went on, at most 15 s); then simhost stops.
   4. HITL: the standard recover on the serial port (disarm, reboot, SYS_HITL 1 again), then the newest log, which must
      be newer than the newest before the flight. SITL: only a log file that appeared after simhost started counts.
   5. The check on that ULog: <python> -B <repo>/<check> <ulog> --out <check.json>, which writes {"verdict": ...}.
@@ -177,6 +178,16 @@ def discard(m):
                 return
         except OSError:   # nothing left (BlockingIOError), or the relay has gone away
             return
+
+
+def answers_runner(m, ack):
+    """A COMMAND_ACK the FC sent to this runner. The relay passes every peer's traffic to every peer, so an answer to the
+    pilot's or a ground station's command reaches the runner too. It must come from the FC, and when it names its
+    receiver (MAVLink 2's target fields, which PX4 fills with the command's sender) that must be the runner."""
+    if (ack.get_srcSystem(), ack.get_srcComponent()) != (m.target_system, m.target_component):
+        return False
+    target = (getattr(ack, 'target_system', 0), getattr(ack, 'target_component', 0))
+    return target == (0, 0) or target == (m.source_system, m.source_component)
 
 
 def end_with_runner():
@@ -477,12 +488,47 @@ class Run:
         for _ in range(5):
             m.mav.command_long_send(m.target_system, m.target_component, mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
                                     0, FORCE_DISARM, 0, 0, 0, 0, 0)
-            ack = m.recv_match(type='COMMAND_ACK', blocking=True, timeout=2)
-            if ack is not None and ack.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
-                self.event('force disarm', result=ack.result)
-                return ack.result
+            end = time.monotonic() + 2
+            while (left := end - time.monotonic()) > 0:
+                ack = m.recv_match(type='COMMAND_ACK', blocking=True, timeout=left)
+                if ack is None:
+                    break
+                if ack.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM and answers_runner(m, ack):
+                    self.event('force disarm', result=ack.result)
+                    return ack.result
         self.event('force disarm', result=None)
         return None
+
+    def let_sitl_log_close(self, m, settle=1.0, wall_limit=15.0):
+        """SITL: keep simhost running after the disarm until PX4's logger has closed this run's log: its newest new log
+        has not grown for `settle` wall seconds while simulated time went on by `settle` seconds or more. The logger
+        notices the disarm on PX4's clock, which in lockstep stands still once simhost stops; stopping simhost right
+        after the disarm's answer could leave the log cut off mid-message (2026-12-22: a truncated ULog, the check
+        INCOMPLETE, on a flight that had completed). Gives up after `wall_limit` wall seconds; the check still decides."""
+        new = sorted(self.sitl_logs() - self.logs_seen, key=lambda p: p.stat().st_mtime)
+        if not new:
+            return None
+        log, t0, sim0 = new[-1], time.monotonic(), self.sim_seconds() or 0.0
+        size, since = -1, t0
+        while time.monotonic() - t0 < wall_limit and self.procs['simhost'].poll() is None:
+            now = time.monotonic()
+            try:
+                grown = log.stat().st_size
+            except OSError:
+                grown = size
+            if grown != size:
+                size, since = grown, now
+            sim = (self.sim_seconds() or 0.0) - sim0
+            if now - since >= settle and sim >= settle:
+                self.event('sitl log closed', size=size, waited_wall_s=round(now - t0, 2),
+                           waited_simulated_s=round(sim, 2))
+                return True
+            discard(m)
+            time.sleep(TICK_S)
+        self.event('sitl log closed', problem='still growing or simulated time stood still', size=size,
+                   waited_wall_s=round(time.monotonic() - t0, 2),
+                   waited_simulated_s=round((self.sim_seconds() or 0.0) - sim0, 2))
+        return False
 
     def stop(self):
         for name in ('pilot', 'simhost'):
@@ -575,6 +621,8 @@ class Run:
             self.start_pilot()
             summary['pilot_exit'] = self.wait_pilot(m)
             summary['force_disarm'] = self.force_disarm(m)   # while simhost runs: PX4 logs it, lockstep keeps going
+            if self.a.mode == 'sitl':
+                summary['log_closed'] = self.let_sitl_log_close(m)
         except BaseException as e:  # noqa: BLE001  (every failure ends in the summary; the closing steps are owed)
             summary['error'] = f'{type(e).__name__}: {e}'
             self.event('error', error=summary['error'])

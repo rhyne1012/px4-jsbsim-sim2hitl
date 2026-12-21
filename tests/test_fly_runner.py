@@ -232,6 +232,57 @@ def wait_until(condition, seconds=10):
 
 
 @unittest.skipUnless(shutil.which('cmake'), 'cmake is not installed')
+class ForceDisarmAnswer(unittest.TestCase):
+    """The relay passes every peer's traffic to every peer: only the FC's answer to the runner's own command counts."""
+    ARM = fly.mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM
+
+    class Ack:
+        def __init__(self, src, target, result=0, command=None):
+            self.src, self.target_system, self.target_component = src, *target
+            self.command, self.result = command or ForceDisarmAnswer.ARM, result
+
+        def get_srcSystem(self):
+            return self.src[0]
+
+        def get_srcComponent(self):
+            return self.src[1]
+
+    def disarm(self, acks):
+        """force_disarm against a link that answers with acks, in order. (its result, commands sent)"""
+        sent = []
+
+        class Port:
+            def recv(self, n):
+                raise BlockingIOError
+
+        class Mav:
+            def command_long_send(self, *a):
+                sent.append(a)
+
+        queue = list(acks)
+        link = mock.Mock(target_system=1, target_component=1, source_system=254, source_component=191, port=Port(),
+                         mav=Mav())
+        link.recv_match = lambda **kw: queue.pop(0) if queue else None
+        with tempfile.TemporaryDirectory() as d:
+            run = fly.Run(args(make_repo(Path(d), ''), Path(d) / 'run', mode='hitl'))
+            return run.force_disarm(link), len(sent)
+
+    def test_the_answer_to_the_pilot_is_not_taken(self):
+        result, sent = self.disarm([self.Ack((1, 1), (255, 0), result=4), self.Ack((1, 1), (254, 191), result=0)])
+        self.assertEqual((result, sent), (0, 1))   # the runner's own answer, without sending the command again
+
+    def test_an_answer_from_another_component_is_not_taken(self):
+        result, _ = self.disarm([self.Ack((255, 190), (254, 191), result=4), self.Ack((1, 1), (254, 191), result=0)])
+        self.assertEqual(result, 0)
+
+    def test_an_answer_without_a_receiver_is_taken(self):   # MAVLink 1, or an FC that leaves the fields empty
+        self.assertEqual(self.disarm([self.Ack((1, 1), (0, 0), result=0)]), (0, 1))
+
+    def test_no_answer_to_the_runner(self):
+        result, sent = self.disarm([self.Ack((1, 1), (255, 0))] * 3)
+        self.assertEqual((result, sent), (None, 5))
+
+
 class SimhostBuild(unittest.TestCase):
     """What flies is what is checked out: simhost is built when its sources changed, and only then."""
     def test_build(self):
