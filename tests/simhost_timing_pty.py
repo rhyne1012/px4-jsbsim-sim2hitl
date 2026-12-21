@@ -137,7 +137,7 @@ def main():
     realtime_line = next((x for x in err.splitlines() if 'real-time priority' in x), None)
     values = [float(x) for x in lateness_file.read_text().split()]
     ordered = sorted(values)
-    steps = round(summary['simulated_s'] / (HIL_PERIOD_MS / 1e3))
+    steps = summary['steps']
     over = sum(v > HIL_PERIOD_MS for v in values)
 
     gaps = [(b - c) / 1e6 for c, b in zip(arrivals, arrivals[1:])]
